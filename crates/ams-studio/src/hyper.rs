@@ -329,6 +329,7 @@ pub struct Hyper {
     pub rows: Vec<RowDef>,
     pub look: Look,
     table: Table,
+    water_rich: f64,
     /// Where the code and the table were found (for the menu's tooltip).
     pub source: PathBuf,
     pub table_path: PathBuf,
@@ -549,7 +550,7 @@ impl Hyper {
                 r.vmax = r.vmin + 1.0;
             }
         }
-        Ok(Hyper { rows, look, table, source: PathBuf::new(), table_path: PathBuf::new() })
+        Ok(Hyper { rows, look, table, water_rich: consts.water_rich, source: PathBuf::new(), table_path: PathBuf::new() })
     }
 
     /// Whether the table has rows for a specimen.
@@ -608,6 +609,80 @@ impl Hyper {
                 }
             };
             out.insert(cube, v);
+        }
+        out
+    }
+
+    /// Cube-level SWIR medians across all measured faces of one specimen (`compute_specimen_spectral` in
+    /// `ams_phyllic_veins_swir_pipeline.py`), keyed by `(letter, slice)`.
+    pub fn swir_cube_metrics(&self, specimen: &str) -> HashMap<(char, u32), ams_core::alteration::SwirCubeMetrics> {
+        let mut out = HashMap::new();
+        let t = &self.table;
+        let (Some(d22), Some(ok22), Some(w22), Some(d19), Some(ok19), Some(d25), Some(ok25), Some(ism), Some(ok_ism)) = (
+            t.num("D2200"),
+            t.flag("2200_ok"),
+            t.num("W2200"),
+            t.num("D1900"),
+            t.flag("1900_ok"),
+            t.num("D2250"),
+            t.flag("2250_ok"),
+            t.num("ISM"),
+            t.flag("ISM_ok"),
+        ) else {
+            return out;
+        };
+        let spec = t.text("specimen");
+        let cube = t.text("cube");
+        let n = spec.len();
+        let zeo = t.flag("zeolite_flag").unwrap_or_else(|| vec![false; n]);
+        let ok14 = t.flag("1400_ok").unwrap_or_else(|| vec![false; n]);
+        let w14 = t.num("W1400").unwrap_or_else(|| vec![f64::NAN; n]);
+
+        #[derive(Default)]
+        struct Acc {
+            d22: Vec<f64>,
+            w22: Vec<f64>,
+            ism: Vec<f64>,
+            d19: Vec<f64>,
+            d25: Vec<f64>,
+            n_pq: usize,
+        }
+        let mut groups: HashMap<(char, u32), Acc> = HashMap::new();
+        for i in 0..n {
+            if spec[i] != specimen {
+                continue;
+            }
+            let Some((letter, slice)) = ams_core::alteration::cube_key(cube[i]) else { continue };
+            let clip_ok = |ok: bool, v: f64| if !ok { 0.0 } else if v.is_finite() { v.max(0.0) } else { f64::NAN };
+            let d22_c = clip_ok(ok22[i], d22[i]);
+            let d25_c = clip_ok(ok25[i], d25[i]);
+            let d19_c = clip_ok(ok19[i], d19[i]);
+            let w22_c = if ok22[i] && d22[i].is_finite() && d22[i] >= 0.03 { w22[i] } else { f64::NAN };
+            let water = zeo[i] || (ok14[i] && w14[i].is_finite() && w14[i] >= self.water_rich);
+            let ism_d = if ok_ism[i] && !water { ism[i] } else { f64::NAN };
+            let is_pq = d22_c.is_finite() && d22_c < 0.065 && d19_c.is_finite() && d19_c < 0.085 && d25_c.is_finite() && d25_c < 0.015;
+            let acc = groups.entry((letter, slice)).or_default();
+            acc.d22.push(d22_c);
+            acc.w22.push(w22_c);
+            acc.ism.push(ism_d);
+            acc.d19.push(d19_c);
+            acc.d25.push(d25_c);
+            if is_pq {
+                acc.n_pq += 1;
+            }
+        }
+        for (k, a) in groups {
+            out.insert(
+                k,
+                ams_core::alteration::SwirCubeMetrics {
+                    d2200: quantile(&a.d22, 0.5),
+                    w2200: quantile(&a.w22, 0.5),
+                    ism: quantile(&a.ism, 0.5),
+                    d1900: quantile(&a.d19, 0.5),
+                    d2250: quantile(&a.d25, 0.5),
+                    n_pq_faces: a.n_pq,
+                },
+            );
         }
         out
     }
@@ -780,5 +855,28 @@ WATER_RICH_W1400 = 1413.0
         let h2 = Hyper::from_parts(SRC, "ISM_MIN_D2200 = 0.05\n", csv, &["cube_d2200".into()]).unwrap();
         let row = h2.rows.iter().position(|r| r.key == "cube_d2200").unwrap();
         assert!((h2.cube_values("ER1", row)[&(1, 'C')] - 0.20).abs() < 1e-9);
+    }
+
+    #[test]
+    fn swir_cube_metrics_aggregates_all_faces_and_excludes_water_rich_ism() {
+        let csv = "specimen,cube,side,D2200,2200_ok,W2200,D1900,1900_ok,D2250,2250_ok,W900,900_ok,ISM,ISM_ok,zeolite_flag,1400_ok,W1400\n\
+            ER1,A1,BTM,0.20,True,2202.0,0.10,True,0.005,True,900.0,True,2.5,True,False,True,1410.0\n\
+            ER1,A1,BK,0.02,True,2195.0,0.04,True,0.005,True,900.0,True,1.0,True,True,True,1410.0\n\
+            ER1,A1,L,0.05,False,2198.0,0.08,False,0.02,False,900.0,True,4.0,True,False,True,1415.0\n";
+        let h = Hyper::from_parts(SRC, "ISM_MIN_D2200 = 0.05\n", csv, &["cube_d2200".into()]).unwrap();
+        let m = h.swir_cube_metrics("ER1");
+        let a1 = m[&('A', 1)];
+        // D2200_c: [0.20, 0.02, 0.0] -> median 0.02
+        assert!((a1.d2200 - 0.02).abs() < 1e-9);
+        // W2200_c: only BTM has 2200_ok && D2200 >= 0.03 -> 2202.0
+        assert!((a1.w2200 - 2202.0).abs() < 1e-9);
+        // ISM_d: BK has zeolite_flag, L has W1400 >= 1413.0 -> only BTM (2.5)
+        assert!((a1.ism - 2.5).abs() < 1e-9);
+        // D1900_c: [0.10, 0.04, 0.0] -> median 0.04
+        assert!((a1.d1900 - 0.04).abs() < 1e-9);
+        // D2250_c: [0.005, 0.005, 0.0] -> median 0.005
+        assert!((a1.d2250 - 0.005).abs() < 1e-9);
+        // is_pq_face: BK (0.02<0.065, 0.04<0.085, 0.005<0.015) and L (0<0.065, 0<0.085, 0<0.015) -> 2 faces
+        assert_eq!(a1.n_pq_faces, 2);
     }
 }

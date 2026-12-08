@@ -136,11 +136,11 @@ pub struct Shape {
 }
 
 impl Shape {
-    /// `None` when the tensor is degenerate: `k3 < 0` (AGICO writes -2.0 there)
-    /// or `k1 == k3` (no anisotropy to describe).
+    /// `None` when the tensor is degenerate: `k3 <= 0` (AGICO writes -2.0 there),
+    /// `k1 == k3` (no anisotropy to describe) or the values are not in the order `k1 >= k3`.
     pub fn from_k(k: [f64; 3]) -> Option<Shape> {
         let [k1, k2, k3] = k;
-        if k3 <= 0.0 || k1 == k3 {
+        if !(k3 > 0.0) || !(k1 > k3) {
             return None;
         }
         let (n1, n2, n3) = (k1.ln(), k2.ln(), k3.ln());

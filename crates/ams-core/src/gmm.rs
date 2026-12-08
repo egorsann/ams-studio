@@ -210,6 +210,26 @@ mod tests {
     }
 
     #[test]
+    fn more_clusters_are_numbered_lowest_x_first_and_each_point_gets_a_label() {
+        let (mut x, mut y) = blobs();
+        // a third blob, far above in x
+        for i in 0..200 {
+            let t = i as f64 / 200.0;
+            x.push(10f64.powf(0.5 + 0.1 * (t * 37.0).sin()));
+            y.push(10f64.powf(2.0 + 0.1 * (t * 53.0).cos()));
+        }
+        let g = fit_log_log(&x, &y, 3).unwrap();
+        assert_eq!(g.k(), 3);
+        assert!(g.means[0][0] < g.means[1][0] && g.means[1][0] < g.means[2][0], "{g:?}");
+        assert_eq!(g.labels.len(), g.n);
+        assert!(g.labels.iter().all(|&l| l < 3));
+        assert!((g.weights.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+        // a count the points cannot support gives nothing: 10 points per cluster are needed
+        assert!(fit_log_log(&x[..25], &y[..25], 3).is_none());
+        assert!(fit_log_log(&x[..30], &y[..30], 3).is_some());
+    }
+
+    #[test]
     fn the_ellipse_is_centred_on_the_cluster_and_values_not_above_zero_are_left_out() {
         let (mut x, mut y) = blobs();
         let n = x.len();

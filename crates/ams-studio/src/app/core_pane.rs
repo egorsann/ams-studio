@@ -5,8 +5,9 @@
 
 use super::core_links::{self, Link};
 use ams_core::depjson;
-use super::{info_icon, tools_ui, App, W_COREVIEW};
+use super::{class_color, info_icon, param_info, tools_ui, App, PARAM_GROUPS, W_COREVIEW};
 use crate::core_view::{self, Cube};
+use ams_core::params::{param_class, N_PARAMS, PARAM_LABELS};
 use egui::{Align, Color32, ColorImage, Layout, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -17,6 +18,15 @@ use std::sync::Arc;
 /// Longest side of a decoded photo in memory; the crops are about 1000 px.
 const TEX_PX: u32 = 256;
 const DEFAULT_NEEDLE: &str = "cube_crops";
+
+/// The 4 direction layers from the AMS dashboard code (`cm_dir_*`), appended after the hyperspectral layers.
+/// `(key, menu label, is_k3, is_geographic)`
+const DIR_LAYERS: [(&str, &str, bool, bool); 4] = [
+    ("cm_dir_spec_bev", "Bird's-eye K1 (photo view)", false, false),
+    ("cm_dir_spec_bev_k3", "Bird's-eye K3 (photo view)", true, false),
+    ("cm_dir_geo", "Geographic K1", false, true),
+    ("cm_dir_geo_k3", "Geographic K3", true, true),
+];
 
 /// A folder with cube photos found below the folder the user pointed at.
 #[derive(Clone)]
@@ -746,23 +756,22 @@ impl App {
 
     /// What the cubes show next: Ctrl+Shift+E the next parameter, Ctrl+Shift+Q the previous one; the photos come first.
     pub(super) fn cv_mode_step(&mut self, ctx: &egui::Context, dir: i32) {
-        match &self.cv.hy {
-            Some(h) => {
-                let n = h.rows.len();
-                self.cv_mode_apply(dir, n);
+        if let Some(h) = &self.cv.hy {
+            let n = h.rows.len();
+            self.cv_mode_apply(dir, n);
+        } else if !self.cv.hy_err.is_empty() {
+            self.cv_mode_apply(dir, 0);
+        } else {
+            if self.cv.hy_rx.is_none() {
+                self.cv.hy_err.clear();
+                self.cv_hyper_load(ctx);
             }
-            None => {
-                if self.cv.hy_rx.is_none() {
-                    self.cv.hy_err.clear();
-                    self.cv_hyper_load(ctx);
-                }
-                self.cv.hy_step = dir;
-            }
+            self.cv.hy_step = dir;
         }
     }
 
-    fn cv_mode_apply(&mut self, dir: i32, n_rows: usize) {
-        let modes = n_rows as i32 + 1;
+    fn cv_mode_apply(&mut self, dir: i32, n_hy: usize) {
+        let modes = (n_hy + DIR_LAYERS.len() + N_PARAMS) as i32 + 1;
         self.cv.mode = (self.cv.mode as i32 + dir).rem_euclid(modes.max(1)) as usize;
         self.cv_mode_set(self.cv.mode);
     }
@@ -770,7 +779,16 @@ impl App {
     /// Sets what the cubes show (0 = photos) and remembers it.
     pub(super) fn cv_mode_set(&mut self, mode: usize) {
         self.cv.mode = mode;
-        self.cv.mode_key = if mode == 0 { String::new() } else { self.cv.hy.as_ref().and_then(|h| h.rows.get(mode - 1)).map(|r| r.key.clone()).unwrap_or_default() };
+        let n_hy = self.cv.hy.as_ref().map_or(0, |h| h.rows.len());
+        self.cv.mode_key = if mode == 0 {
+            String::new()
+        } else if mode - 1 < n_hy {
+            self.cv.hy.as_ref().and_then(|h| h.rows.get(mode - 1)).map(|r| r.key.clone()).unwrap_or_default()
+        } else if mode - 1 - n_hy < DIR_LAYERS.len() {
+            DIR_LAYERS[mode - 1 - n_hy].0.to_string()
+        } else {
+            PARAM_LABELS.get(mode - 1 - n_hy - DIR_LAYERS.len()).map(|l| format!("ams:{l}")).unwrap_or_default()
+        };
         self.save_state();
     }
 
@@ -789,6 +807,10 @@ impl App {
                             self.cv.hy_cube.borrow_mut().clear();
                             if let Some(k) = self.cv.hy.as_ref().and_then(|h| h.rows.iter().position(|r| r.key == self.cv.mode_key)) {
                                 self.cv.mode = k + 1;
+                            } else if let Some(k) = DIR_LAYERS.iter().position(|d| d.0 == self.cv.mode_key) {
+                                self.cv.mode = 1 + n + k;
+                            } else if let Some(p) = self.cv.mode_key.strip_prefix("ams:").and_then(|l| PARAM_LABELS.iter().position(|&x| x == l)) {
+                                self.cv.mode = 1 + n + DIR_LAYERS.len() + p;
                             } else if !self.cv.mode_key.is_empty() {
                                 self.cv.mode_key.clear();
                             }
@@ -799,8 +821,17 @@ impl App {
                         }
                         Err(e) => {
                             self.cv.hy_err = e;
-                            self.cv.mode = 0;
-                            self.cv.hy_step = 0;
+                            if let Some(k) = DIR_LAYERS.iter().position(|d| d.0 == self.cv.mode_key) {
+                                self.cv.mode = 1 + k;
+                            } else if let Some(p) = self.cv.mode_key.strip_prefix("ams:").and_then(|l| PARAM_LABELS.iter().position(|&x| x == l)) {
+                                self.cv.mode = 1 + DIR_LAYERS.len() + p;
+                            } else {
+                                self.cv.mode = 0;
+                            }
+                            let step = std::mem::take(&mut self.cv.hy_step);
+                            if step != 0 {
+                                self.cv_mode_apply(step, 0);
+                            }
                         }
                     }
                     ctx.request_repaint();
@@ -809,8 +840,9 @@ impl App {
                 Err(_) => self.cv.hy_rx = None,
             }
         }
-        // a plot coloured by a hyperspectral parameter needs them too, whether or not the viewer is on
-        if (self.color_master.hyper_on() || self.color.iter().any(|c| c.hyper_on())) && self.cv.hy.is_none() && self.cv.hy_rx.is_none() && self.cv.hy_err.is_empty() {
+        // a plot coloured by a hyperspectral parameter or SWIR 5-zone classification needs them too, whether or not the viewer is on
+        let need_hy = self.color_master.hyper_on() || self.color.iter().any(|c| c.hyper_on()) || self.st_swir5 || (0..3).any(|k| self.cfg(k).swir5);
+        if need_hy && self.cv.hy.is_none() && self.cv.hy_rx.is_none() && self.cv.hy_err.is_empty() {
             self.cv_hyper_load(ctx);
         }
         // a remembered parameter is read in as soon as the viewer is on, so the cubes come back as they were
@@ -1165,40 +1197,90 @@ impl App {
                 ui.close();
             }
             ui.menu_button("Show on the cubes", |ui| {
-                if ui.radio(self.cv.mode == 0, "Photos").clicked() {
-                    pick = Some(0);
-                    ui.close();
-                }
-                match &self.cv.hy {
-                    Some(h) => {
-                        ui.separator();
-                        let mut shown_other = false;
-                        for (k, r) in h.rows.iter().enumerate() {
-                            if !r.in_dashboard && !shown_other && k > 0 && h.rows[k - 1].in_dashboard {
-                                shown_other = true;
+                let n_hy = self.cv.hy.as_ref().map_or(0, |h| h.rows.len());
+                let dark = ui.visuals().dark_mode;
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_min_width(180.0);
+                        ui.set_max_width(240.0);
+                        if ui.radio(self.cv.mode == 0, "Photos").clicked() {
+                            pick = Some(0);
+                            ui.close();
+                        }
+                        match &self.cv.hy {
+                            Some(h) => {
                                 ui.separator();
-                                ui.label(RichText::new("not printed on the dashboard").weak().small());
+                                let mut shown_other = false;
+                                for (k, r) in h.rows.iter().enumerate() {
+                                    if !r.in_dashboard && !shown_other && k > 0 && h.rows[k - 1].in_dashboard {
+                                        shown_other = true;
+                                        ui.separator();
+                                        ui.label(RichText::new("not printed on the dashboard").weak().small());
+                                    }
+                                    if ui.radio(self.cv.mode == k + 1, &r.label).on_hover_text(format!("{}   (colour bar: {})", r.key, r.unit)).clicked() {
+                                        pick = Some(k + 1);
+                                        ui.close();
+                                    }
+                                }
                             }
-                            if ui.radio(self.cv.mode == k + 1, &r.label).on_hover_text(format!("{}   (colour bar: {})", r.key, r.unit)).clicked() {
-                                pick = Some(k + 1);
+                            None => {
+                                ui.separator();
+                                if !self.cv.hy_err.is_empty() {
+                                    ui.label(RichText::new(&self.cv.hy_err).small().color(Color32::from_rgb(214, 90, 90)));
+                                } else if self.cv.hy_rx.is_some() {
+                                    ui.label(RichText::new("reading the hyperspectral parameters ...").weak().small());
+                                } else if ui.button("Hyperspectral parameters ...").on_hover_text("Reads the parameters of the AMS dashboard code (hyperspectral_dashboard_row_dependancy.py) and the spectral feature table next to the data").clicked() {
+                                    load_hy = true;
+                                    ui.close();
+                                }
+                            }
+                        }
+                        ui.separator();
+                        ui.label(RichText::new("Direction layers (AMS)").weak().small());
+                        for (k, (key, label, _, _)) in DIR_LAYERS.iter().enumerate() {
+                            let m_idx = 1 + n_hy + k;
+                            if ui.radio(self.cv.mode == m_idx, *label).on_hover_text(*key).clicked() {
+                                pick = Some(m_idx);
                                 ui.close();
                             }
                         }
-                    }
-                    None => {
                         ui.separator();
-                        if !self.cv.hy_err.is_empty() {
-                            ui.label(RichText::new(&self.cv.hy_err).small().color(Color32::from_rgb(214, 90, 90)));
-                        } else if self.cv.hy_rx.is_some() {
-                            ui.label(RichText::new("reading the hyperspectral parameters ...").weak().small());
-                        } else if ui.button("Hyperspectral parameters ...").on_hover_text("Reads the parameters of the AMS dashboard code (hyperspectral_dashboard_row_dependancy.py) and the spectral feature table next to the data").clicked() {
-                            load_hy = true;
-                            ui.close();
-                        }
-                    }
-                }
-                ui.separator();
-                ui.label(RichText::new("Ctrl+Shift+E next, Ctrl+Shift+Q previous").weak().small());
+                        ui.label(RichText::new("Ctrl+Shift+E next, Ctrl+Shift+Q previous").weak().small());
+                    });
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Rock magnetic parameters (AMS)").weak().small());
+                        let draw_group = |ui: &mut Ui, g_idx: usize, pick: &mut Option<usize>| {
+                            let (title, items) = PARAM_GROUPS[g_idx];
+                            ui.label(RichText::new(title).small().strong());
+                            for &p in items {
+                                let m_idx = 1 + n_hy + DIR_LAYERS.len() + p;
+                                let t = RichText::new(PARAM_LABELS[p]);
+                                let t = match class_color(param_class(p), dark) { Some(c) => t.background_color(c).color(Color32::BLACK), None => t };
+                                if ui.add(egui::Button::selectable(self.cv.mode == m_idx, t).min_size(Vec2::new(92.0, 0.0))).on_hover_text(param_info(p)).clicked() {
+                                    *pick = Some(m_idx);
+                                    ui.close();
+                                }
+                            }
+                            ui.add_space(4.0);
+                        };
+                        ui.horizontal_top(|ui| {
+                            ui.vertical(|ui| {
+                                ui.set_min_width(96.0);
+                                for g in [0, 1, 5, 6] {
+                                    draw_group(ui, g, &mut pick);
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.vertical(|ui| {
+                                ui.set_min_width(96.0);
+                                for g in [2, 3, 4] {
+                                    draw_group(ui, g, &mut pick);
+                                }
+                            });
+                        });
+                    });
+                });
             });
             if ui.button("Reset zoom").clicked() {
                 reset = true;
@@ -1211,7 +1293,14 @@ impl App {
         });
         let title = if self.cv.hover.is_empty() { format!("Core viewer {}", self.cv.specimen) } else { self.cv.hover.clone() };
         let loading = self.cv.total > 0 && self.cv.loaded < self.cv.total;
-        let right = if self.cv.mode > 0 && self.cv.hy.is_none() {
+        let n_hy = self.cv.hy.as_ref().map_or(0, |h| h.rows.len());
+        let dir_idx = (self.cv.mode > n_hy).then(|| self.cv.mode - 1 - n_hy).filter(|&k| k < DIR_LAYERS.len());
+        let param_idx = (self.cv.mode > n_hy + DIR_LAYERS.len()).then(|| self.cv.mode - 1 - n_hy - DIR_LAYERS.len()).filter(|&k| k < N_PARAMS);
+        let right = if let Some(p) = param_idx {
+            format!("{}   (Ctrl+Shift+E / Q)", PARAM_LABELS[p])
+        } else if let Some(k) = dir_idx {
+            format!("{}   (Ctrl+Shift+E / Q)", DIR_LAYERS[k].1)
+        } else if self.cv.mode > 0 && self.cv.hy.is_none() {
             "reading the hyperspectral parameters ...".to_string()
         } else if let Some((h, r)) = self.cv.hy.as_ref().filter(|_| self.cv.mode > 0).and_then(|h| h.rows.get(self.cv.mode - 1).map(|r| (h, r))) {
             if h.has_specimen(&self.cv.specimen) {
@@ -1253,7 +1342,16 @@ impl App {
         let mut hy_faces: Option<Arc<HashMap<(u32, char), crate::hyper::Faces>>> = None;
         let mut hy_row: Option<crate::hyper::RowDef> = None;
         let mut hy_look: Option<crate::hyper::Look> = None;
-        if self.cv.mode > 0 {
+        let mut dir_draw: Option<core_view::DirDraw> = None;
+        let mut param_draw: Option<core_view::ParamDraw> = None;
+        if let Some(p) = param_idx {
+            let d_scale = self.cv.hy.as_ref().map_or(0.65, |h| h.look.d_scale);
+            param_draw = Some(self.cv_build_param_draw(d, p, d_scale));
+        } else if let Some(dk) = dir_idx {
+            let (_, label, is_k3, is_geo) = DIR_LAYERS[dk];
+            let d_scale = self.cv.hy.as_ref().map_or(0.65, |h| h.look.d_scale);
+            dir_draw = Some(self.cv_build_dir_draw(d, label, is_k3, is_geo, d_scale));
+        } else if self.cv.mode > 0 {
             if let Some(h) = self.cv.hy.clone() {
                 let row = self.cv.mode - 1;
                 if let Some(r) = h.rows.get(row) {
@@ -1269,12 +1367,162 @@ impl App {
             (Some(f), Some(r), Some(l)) => Some(core_view::HyperDraw { faces: f, row: r, look: l }),
             _ => None,
         };
-        let out = core_view::draw(ui, body, &self.cv.cubes, &self.cv.textures, &d.selected, &d.active, &mut self.cv.view, th, &self.cv.specimen, hy.as_ref());
+        let mut out = core_view::draw(ui, body, &self.cv.cubes, &self.cv.textures, &d.selected, &d.active, &mut self.cv.view, th, &self.cv.specimen, hy.as_ref(), dir_draw.as_ref(), param_draw.as_ref());
+        if let (Some(b), Some(want_pass)) = (&mut out.band, crate::plots::f_test_band_filter(ui)) {
+            b.retain(|&i| {
+                d.specs.get(i).is_some_and(|s| {
+                    let f = if self.out_phase { s.outphase.ftest[0] } else { s.inphase.ftest[0] };
+                    crate::plots::main_f_matches(f, want_pass)
+                })
+            });
+        }
         if self.cv.dir.is_none() && !self.cv.win && self.cv.scan.is_none() {
             ui.painter().text(body.center(), egui::Align2::CENTER_CENTER, format!("No cube photos are linked to {}.   \u{25b8} Link cube folders ...", self.cv_open_id()), egui::FontId::proportional(14.0), th.ink());
         }
         self.cv.hover = out.hover.clone().unwrap_or_default();
         out
+    }
+
+    fn cv_build_dir_draw(&self, d: &crate::doc::Doc, label: &str, is_k3: bool, is_geo: bool, d_scale: f32) -> core_view::DirDraw {
+        use ams_core::alteration::{self, F_CRITICAL, SUB_F_CRITICAL};
+        use ams_core::coords::CoordSys;
+        use ams_core::core::slice_of;
+
+        let cs = if is_geo { CoordSys::Geographic } else { CoordSys::Specimen };
+        let derived = d.derive(self.out_phase, cs, &self.orient);
+        let n = d.specs.len().min(derived.len());
+        let alt = self.alt.as_ref().and_then(|(_, a)| a.as_ref());
+        let background: Vec<Option<bool>> = (0..n).map(|i| alt.map_or(Some(false), |a| a.altered(&d.specs[i].name).map(|x| !x))).collect();
+
+        let ref_idx = if is_k3 { 2 } else { 0 };
+        let ref_sub = if is_k3 { 2 } else { 1 };
+        let mut all_dirs: Vec<[(f64, f64); 3]> = Vec::with_capacity(n);
+        let mut all_res: Vec<[bool; 3]> = Vec::with_capacity(n);
+        let mut ref_dirs: Vec<(f64, f64)> = Vec::with_capacity(n);
+        let mut ref_res: Vec<bool> = Vec::with_capacity(n);
+
+        for i in 0..n {
+            let mut di = derived[i].axes.dec_inc;
+            if !is_geo {
+                di = [
+                    core_view::specimen_bev(di[0].0, di[0].1),
+                    core_view::specimen_bev(di[1].0, di[1].1),
+                    core_view::specimen_bev(di[2].0, di[2].1),
+                ];
+            }
+            let ph = if self.out_phase { &d.specs[i].outphase } else { &d.specs[i].inphase };
+            let r1 = ph.ftest[0] >= F_CRITICAL && ph.ftest[1] >= SUB_F_CRITICAL;
+            let r3 = ph.ftest[0] >= F_CRITICAL && ph.ftest[2] >= SUB_F_CRITICAL;
+            let r2 = r1 && r3;
+            let res = [r1, r2, r3];
+            all_dirs.push(di);
+            all_res.push(res);
+            ref_dirs.push(di[ref_idx]);
+            ref_res.push(ph.ftest[0] >= F_CRITICAL && ph.ftest[ref_sub] >= SUB_F_CRITICAL);
+        }
+
+        let (devs, ref_kind) = alteration::deviations(&ref_dirs, &ref_res, &background);
+        let use_bg = matches!(ref_kind, alteration::RefKind::Background(_));
+        let mean_pts: Vec<(f64, f64)> = (0..n)
+            .filter(|&i| ref_res[i] && (!use_bg || background[i] == Some(true)))
+            .map(|i| ref_dirs[i])
+            .collect();
+        let mean_dec_inc = alteration::axial_mean(&mean_pts).map(|m| {
+            let dec = m[0].atan2(m[1]).to_degrees().rem_euclid(360.0);
+            let inc = m[2].abs().clamp(0.0, 1.0).asin().to_degrees();
+            (dec, inc)
+        });
+
+        let mut geo_planes: Vec<Vec<(f32, f32)>> = vec![];
+        if is_geo {
+            for q in &self.st_planes {
+                if !q.on || !q.applies_to(Some(&self.cv.specimen)) {
+                    continue;
+                }
+                let (dd, dp) = (q.dip_dir.to_radians(), q.dip.to_radians());
+                let strike = [(dd - std::f64::consts::FRAC_PI_2).sin(), (dd - std::f64::consts::FRAC_PI_2).cos(), 0.0];
+                let down_dip = [dp.cos() * dd.sin(), dp.cos() * dd.cos(), dp.sin()];
+                let pts: Vec<(f32, f32)> = (0..36)
+                    .map(|k| {
+                        let t = std::f64::consts::PI * k as f64 / 35.0;
+                        let (ct, st) = (t.cos(), t.sin());
+                        let vx = ct * strike[0] + st * down_dip[0];
+                        let vy = ct * strike[1] + st * down_dip[1];
+                        let vz = ct * strike[2] + st * down_dip[2];
+                        let dec = vx.atan2(vy).to_degrees().rem_euclid(360.0);
+                        let inc = vz.clamp(0.0, 1.0).asin().to_degrees();
+                        let (px, py) = ams_core::density::project(dec, inc);
+                        (px as f32, py as f32)
+                    })
+                    .collect();
+                geo_planes.push(pts);
+            }
+        }
+
+        let mut cubes = HashMap::new();
+        for i in 0..n {
+            if let Some(sl) = slice_of(&d.specs[i].name) {
+                let letter = d.specs[i].name.trim().chars().next().unwrap_or('A');
+                cubes.insert((sl, letter), core_view::DirCube {
+                    dev: devs[i],
+                    dec_inc: all_dirs[i],
+                    resolved: all_res[i],
+                    planes: geo_planes.clone(),
+                });
+            }
+        }
+
+        core_view::DirDraw {
+            label: label.to_string(),
+            is_k3,
+            d_scale,
+            mean_dec_inc,
+            cubes,
+        }
+    }
+
+    fn cv_build_param_draw(&self, d: &crate::doc::Doc, param: usize, d_scale: f32) -> core_view::ParamDraw {
+        use ams_core::core::slice_of;
+        use ams_core::params::{param_values_vol, phase_angle, K1_DEV, K3_DEV, PHASE_ANGLE, REF_VOLUME};
+
+        let n = d.specs.len().min(self.derived.len());
+        let mut per_cube: Vec<((u32, char), f64)> = Vec::with_capacity(n);
+        for i in 0..n {
+            if !d.active.get(i).copied().unwrap_or(true) {
+                continue;
+            }
+            let Some(sl) = slice_of(&d.specs[i].name) else { continue };
+            let letter = d.specs[i].name.trim().chars().next().unwrap_or('A');
+            let val = match param {
+                K1_DEV => self.dev.get(i).map_or(f64::NAN, |v| v[0]),
+                K3_DEV => self.dev.get(i).map_or(f64::NAN, |v| v[1]),
+                PHASE_ANGLE => phase_angle(d.specs[i].inphase.km, d.specs[i].outphase.km),
+                _ => {
+                    let dr = &self.derived[i];
+                    let ph = if self.out_phase { &d.specs[i].outphase } else { &d.specs[i].inphase };
+                    let vol = if d.specs[i].volume_cm3 > 0.0 { d.specs[i].volume_cm3 } else { REF_VOLUME };
+                    param_values_vol(dr.km, &dr.axes, ph, vol)[param]
+                }
+            };
+            per_cube.push(((sl, letter), val));
+        }
+
+        let cfg = crate::plots::ColorCfg { on: true, param, ..crate::plots::ColorCfg::default() };
+        let range = cfg.range(per_cube.iter().map(|&(_, v)| v));
+        let mut cubes = HashMap::new();
+        for (key, val) in per_cube {
+            if let Some(col) = cfg.color(val, range) {
+                cubes.insert(key, (val, col));
+            }
+        }
+        core_view::ParamDraw {
+            label: PARAM_LABELS[param.min(N_PARAMS - 1)].to_string(),
+            lo: range.0,
+            hi: range.1,
+            palette: cfg.palette,
+            d_scale,
+            cubes,
+        }
     }
 }
 
@@ -1376,6 +1624,121 @@ mod tests {
         }
         assert_eq!(scan(&dir, "").1.first().map(|f| f.n), Some(3));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn show_on_cubes_menu_fits_compactly_with_both_columns() {
+        let ctx = egui::Context::default();
+        let mut frame_t = 0.0f64;
+        let hy_labels = [
+            ("White mica D2200", true),
+            ("Al-OH pos. W2200 shift", true),
+            ("ISM, water-rich removed", true),
+            ("Fe3+ D900", true),
+            ("Fe3+ pos. W900 shift", true),
+            ("Chlorite D2250", true),
+            ("Chlorite pos. W2250 shift", true),
+            ("Zeolite-like H2O D1900", true),
+            ("Zeolite H2O W1400 shift", true),
+            ("Zeolite H2O W1900 shift", true),
+            ("ISM illite->musc.", false),
+            ("Epidote D1550", false),
+        ];
+        let mut step = |events: Vec<egui::Event>| -> (egui::FullOutput, Option<Rect>, Option<Rect>) {
+            frame_t += 0.25;
+            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))), events, time: Some(frame_t), ..Default::default() };
+            let mut r_btn = None;
+            let mut r_sub = None;
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::Area::new(ui.scope_id().with("test_area")).fixed_pos(Pos2::new(320.0, 20.0)).show(ui.ctx(), |ui| {
+                    let resp = ui.menu_button("\u{25b8}", |ui| {
+                        let _ = ui.button("Link cube folders ...");
+                        let sub = ui.menu_button("Show on the cubes", |ui| {
+                            ui.horizontal_top(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_min_width(180.0);
+                                    ui.set_max_width(240.0);
+                                    let _ = ui.radio(false, "Photos");
+                                    ui.separator();
+                                    let mut shown_other = false;
+                                    for (k, &(lbl, in_dash)) in hy_labels.iter().enumerate() {
+                                        if !in_dash && !shown_other && k > 0 && hy_labels[k - 1].1 {
+                                            shown_other = true;
+                                            ui.separator();
+                                            ui.label(RichText::new("not printed on the dashboard").weak().small());
+                                        }
+                                        let _ = ui.radio(k == 0, lbl);
+                                    }
+                                    ui.separator();
+                                    ui.label("Direction layers (AMS)");
+                                    for (_, lbl, _, _) in DIR_LAYERS {
+                                        let _ = ui.radio(false, lbl);
+                                    }
+                                    ui.separator();
+                                    ui.label(RichText::new("Ctrl+Shift+E next, Ctrl+Shift+Q previous").weak().small());
+                                });
+                                ui.separator();
+                                ui.vertical(|ui| {
+                                    ui.label("Rock magnetic parameters (AMS)");
+                                    ui.horizontal_top(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.set_min_width(96.0);
+                                            for g in [0, 1, 5, 6] {
+                                                let (title, items) = PARAM_GROUPS[g];
+                                                ui.label(title);
+                                                for &p in items {
+                                                    let _ = ui.add(egui::Button::selectable(false, PARAM_LABELS[p]).min_size(Vec2::new(92.0, 0.0)));
+                                                }
+                                            }
+                                        });
+                                        ui.add_space(4.0);
+                                        ui.vertical(|ui| {
+                                            ui.set_min_width(96.0);
+                                            for g in [2, 3, 4] {
+                                                let (title, items) = PARAM_GROUPS[g];
+                                                ui.label(title);
+                                                for &p in items {
+                                                    let _ = ui.add(egui::Button::selectable(false, PARAM_LABELS[p]).min_size(Vec2::new(92.0, 0.0)));
+                                                }
+                                            }
+                                        });
+                                    });
+                                });
+                            });
+                        });
+                        r_sub = Some(sub.response.rect);
+                    });
+                    r_btn = Some(resp.response.rect);
+                });
+            });
+            out.textures_delta.clear();
+            (out, r_btn, r_sub)
+        };
+        let (_, r1, _) = step(vec![]);
+        let p1 = r1.expect("menu button rect").center();
+        let _ = step(vec![egui::Event::PointerMoved(p1)]);
+        let _ = step(vec![egui::Event::PointerButton { pos: p1, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+        let (_, _, r2) = step(vec![egui::Event::PointerButton { pos: p1, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+        let r2 = r2.or_else(|| step(vec![]).2);
+        let p2 = r2.expect("Show on the cubes rect").center();
+        let _ = step(vec![egui::Event::PointerMoved(p2)]);
+        let _ = step(vec![egui::Event::PointerButton { pos: p2, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+        let _ = step(vec![egui::Event::PointerButton { pos: p2, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+        let (out3, _, _) = step(vec![]);
+        let mut found_phase_angle = false;
+        let mut max_x = 0.0f32;
+        for clipped in &out3.shapes {
+            if let egui::epaint::Shape::Text(t) = &clipped.shape {
+                let r = t.visual_bounding_rect();
+                max_x = max_x.max(r.max.x);
+                if t.galley.text() == "Phase_Angle*" {
+                    found_phase_angle = true;
+                }
+            }
+        }
+        eprintln!("show_on_cubes: found_phase_angle={found_phase_angle}, max_x={max_x}");
+        assert!(found_phase_angle, "Phase_Angle* must be visible in Show on the cubes submenu");
+        assert!(max_x < 960.0, "submenu must stay compact (<960px from x=320), got max_x={max_x}");
     }
 }
 

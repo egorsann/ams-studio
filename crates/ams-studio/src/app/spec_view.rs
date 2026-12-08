@@ -252,6 +252,7 @@ impl App {
                 match (p, self.dev.get(i)) {
                     (ams_core::params::K1_DEV, Some(v)) => v[0],
                     (ams_core::params::K3_DEV, Some(v)) => v[1],
+                    (ams_core::params::PHASE_ANGLE, _) => ams_core::params::phase_angle(doc.specs[i].inphase.km, doc.specs[i].outphase.km),
                     _ => param_values_vol(d.km, &d.axes, ph, vol)[p],
                 }
             })

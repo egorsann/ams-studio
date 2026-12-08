@@ -643,6 +643,7 @@ pub fn run(out: &Path) -> usize {
                 c.y.log = log;
                 c.fit = true;
                 c.gmm = true;
+                c.gmm_k = if log { 4 } else { 2 };
                 a.panes[1] = c;
             });
             h.frames(4, big);
@@ -676,9 +677,9 @@ pub fn run(out: &Path) -> usize {
         h.step("open a specimen with cube names", move |a, _| a.open_path(f));
         // a small feature table: B2 is not in it, A1 has two shots on its bottom face
         let src = "FEATURES_CSV = os.path.join(_SPEC_OUT, \"x.csv\")\nCUBE_ROWS = {\n    \"cube_d2200\": (\"D2200\", \"2200_ok\", \"White mica\\nD2200\", \"depth\"),\n}\n";
-        let mut csv = String::from("specimen,cube,side,D2200,2200_ok,W2200,W900,900_ok,ISM,ISM_ok,zeolite_flag,1400_ok,W1400\n");
+        let mut csv = String::from("specimen,cube,side,D2200,2200_ok,W2200,D1900,1900_ok,D2250,2250_ok,W900,900_ok,ISM,ISM_ok,zeolite_flag,1400_ok,W1400\n");
         for (c, v) in [("A1", 0.10), ("A1", 0.30), ("B1", 0.20), ("C1", 0.40), ("D1", 0.50), ("A2", 0.60)] {
-            csv += &format!("ZZ01,{c},BTM,{v},True,2200.0,880.0,True,2.0,True,False,True,1410.0\n");
+            csv += &format!("ZZ01,{c},BTM,{v},True,2200.0,0.20,True,0.04,True,880.0,True,2.0,True,False,True,1410.0\n");
         }
         let hy = crate::hyper::Hyper::from_parts(src, "ISM_MIN_D2200 = 0.05\n", &csv, &["cube_d2200".to_string()]).unwrap();
         h.app.cv.hy = Some(std::sync::Arc::new(hy));
@@ -699,6 +700,21 @@ pub fn run(out: &Path) -> usize {
         h.step("the hyperspectral colour-coding off again", |a, _| {
             a.color[1] = ColorCfg::default();
             a.color_own[1] = false;
+        });
+        h.frames(2, big);
+        h.step("SWIR 5-zone classification on stereonet, scatter and polar", |a, _| {
+            a.st_swir5 = true;
+            a.panes[1].swir5 = true;
+            a.panes[2].polar = true;
+            a.panes[2].swir5 = true;
+        });
+        h.frames(4, big);
+        h.check("SWIR 5-zone classification computed for ZZ01", h.app.swir5_cls.as_ref().map_or(false, |c| c.zones.iter().filter(|z| z.is_some()).count() == 5), "missing swir5_cls".into());
+        h.step("SWIR 5-zone classification off again", |a, _| {
+            a.st_swir5 = false;
+            a.panes[1].swir5 = false;
+            a.panes[2].polar = false;
+            a.panes[2].swir5 = false;
         });
         h.frames(2, big);
     }

@@ -35,7 +35,14 @@ pub(super) struct PaneCfg {
     /// Draw a Gaussian mixture of two clusters fitted to the points of a scatter plot, and colour the points by cluster
     /// (also in the hidden Curve fit section of the pane's settings).
     pub gmm: bool,
+    /// How many clusters the mixture has (2 to `GMM_K_MAX`).
+    pub gmm_k: usize,
+    /// Colour points by the non-magnetic SWIR 5-zone alteration classification (inside Curve fit & classification).
+    pub swir5: bool,
 }
+
+/// The most clusters the mixture can be given (the plot has a colour for each).
+pub(super) const GMM_K_MAX: usize = 6;
 
 impl PaneCfg {
     /// The original Anisoft 6 plot of pane `k` (0 top right: N vs Kmean, 1 bottom left: P vs Kmean, 2 bottom right: T vs P);
@@ -59,6 +66,8 @@ impl PaneCfg {
             polar_log: false,
             fit: false,
             gmm: false,
+            gmm_k: 2,
+            swir5: false,
         };
         if k == 2 {
             c.x = AxisCfg::new(p);
@@ -75,15 +84,15 @@ impl PaneCfg {
         let a = |a: &AxisCfg| format!("{}:{}:{}:{}:{}", a.param, a.auto as u8, a.min, a.max, a.log as u8);
         let kind = XyKind::ALL.iter().position(|k| *k == self.kind).unwrap_or(0);
         format!(
-            "{kind}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
-            a(&self.hist), a(&self.x), a(&self.y), self.bins, self.sel_only as u8, self.diag as u8, self.conf as u8, self.connect as u8, self.legend as u8, self.zero as u8, (self.group == GroupBy::Sample) as u8, self.polar as u8, self.polar_log as u8, self.fit as u8, self.gmm as u8
+            "{kind}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            a(&self.hist), a(&self.x), a(&self.y), self.bins, self.sel_only as u8, self.diag as u8, self.conf as u8, self.connect as u8, self.legend as u8, self.zero as u8, (self.group == GroupBy::Sample) as u8, self.polar as u8, self.polar_log as u8, self.fit as u8, self.gmm as u8, self.gmm_k, self.swir5 as u8
         )
     }
 
     fn from_line(s: &str) -> Option<PaneCfg> {
         let f: Vec<&str> = s.trim().split('|').collect();
-        // 11 fields: written before the group-by choice existed; 12: before the polar plot; 14: before the curve fit; 15: before the mixture
-        if f.len() != 11 && f.len() != 12 && f.len() != 14 && f.len() != 15 && f.len() != 16 {
+        // 11 fields: written before the group-by choice existed; 12: before the polar plot; 14: before the curve fit; 15: before the mixture; 16: before its cluster count; 17: before SWIR 5-zone
+        if !matches!(f.len(), 11 | 12 | 14 | 15 | 16 | 17 | 18) {
             return None;
         }
         let axis = |t: &str| -> Option<AxisCfg> {
@@ -116,6 +125,8 @@ impl PaneCfg {
             polar_log: f.get(13).map_or(false, |t| flag(t)),
             fit: f.get(14).map_or(false, |t| flag(t)),
             gmm: f.get(15).map_or(false, |t| flag(t)),
+            gmm_k: f.get(16).and_then(|t| t.parse::<usize>().ok()).map_or(2, |k| k.clamp(2, GMM_K_MAX)),
+            swir5: f.get(17).map_or(false, |t| flag(t)),
         })
     }
 }
@@ -130,7 +141,7 @@ pub(super) struct ResetSnap {
     key: Option<PathBuf>,
     spec: [Option<PaneCfg>; 3],
     show_k: [bool; 3],
-    st: (bool, bool, bool, bool, bool),
+    st: (bool, bool, bool, bool, bool, bool),
     overlay: super::analysis_ui::StereoOverlay,
     color: [crate::plots::ColorCfg; 4],
     color_own: [bool; 4],
@@ -189,7 +200,7 @@ impl App {
             key: key.clone(),
             spec: [0, 1, 2].map(|k| key.as_ref().and_then(|p| self.spec_cfg[k].get(p).cloned())),
             show_k: self.show_k,
-            st: (self.st_data, self.st_caption, self.st_legend, self.st_connect, self.st_mf),
+            st: (self.st_data, self.st_caption, self.st_legend, self.st_connect, self.st_mf, self.st_swir5),
             overlay: self.st_overlay.clone(),
             color: self.color.clone(),
             color_own: self.color_own,
@@ -205,7 +216,7 @@ impl App {
             });
         }
         self.show_k = [true; 3];
-        (self.st_data, self.st_caption, self.st_legend, self.st_connect, self.st_mf) = (true, true, true, false, false);
+        (self.st_data, self.st_caption, self.st_legend, self.st_connect, self.st_mf, self.st_swir5) = (true, true, true, false, false, false);
         self.st_overlay = Default::default();
         self.color_own = [false; 4];
         self.apply_master_color();
@@ -231,7 +242,7 @@ impl App {
             }
         }
         self.show_k = s.show_k;
-        (self.st_data, self.st_caption, self.st_legend, self.st_connect, self.st_mf) = s.st;
+        (self.st_data, self.st_caption, self.st_legend, self.st_connect, self.st_mf, self.st_swir5) = s.st;
         self.st_overlay = s.overlay;
         self.color = s.color;
         self.color_own = s.color_own;
@@ -337,8 +348,10 @@ mod tests {
         c.polar_log = true;
         c.fit = true;
         c.gmm = true;
+        c.gmm_k = 4;
+        c.swir5 = true;
         let back = PaneCfg::from_line(&c.to_line()).unwrap();
-        assert!(back == c && back.fit && back.gmm);
+        assert!(back == c && back.fit && back.gmm && back.gmm_k == 4 && back.swir5);
         assert!(PaneCfg::from_line("garbage").is_none());
         // a line written before the curve fit existed (14 fields) reads with it off
         let old: Vec<String> = c.to_line().split('|').take(14).map(|s| s.to_string()).collect();
@@ -348,6 +361,17 @@ mod tests {
         let old: Vec<String> = c.to_line().split('|').take(15).map(|s| s.to_string()).collect();
         let back = PaneCfg::from_line(&old.join("|")).unwrap();
         assert!(back.fit && !back.gmm);
+        // one from before the cluster count (16 fields) reads with 2 clusters, and a silly count is held to the range
+        let old: Vec<String> = c.to_line().split('|').take(16).map(|s| s.to_string()).collect();
+        let back = PaneCfg::from_line(&old.join("|")).unwrap();
+        assert!(back.gmm && back.gmm_k == 2);
+        // one from before SWIR 5-zone classification (17 fields) reads with it off
+        let old: Vec<String> = c.to_line().split('|').take(17).map(|s| s.to_string()).collect();
+        let back = PaneCfg::from_line(&old.join("|")).unwrap();
+        assert!(back.gmm && back.gmm_k == 4 && !back.swir5);
+        let mut wild: Vec<String> = c.to_line().split('|').map(|s| s.to_string()).collect();
+        wild[16] = "99".to_string();
+        assert_eq!(PaneCfg::from_line(&wild.join("|")).unwrap().gmm_k, GMM_K_MAX);
     }
 
     #[test]

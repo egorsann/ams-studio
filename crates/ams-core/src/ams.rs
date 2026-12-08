@@ -82,7 +82,9 @@ impl Axes {
     pub fn from_tensor(t: &Mat3) -> Axes {
         let (k_raw, vecs) = eig_sym(t);
         let mean = (k_raw[0] + k_raw[1] + k_raw[2]) / 3.0;
-        let k_norm = if mean != 0.0 {
+        // a mean <= 0 (Km <= 0, an out-of-phase signal near zero) would flip the signs and the order of the axes: the
+        // eigenvalues are then kept as stored and the shape is left undefined, like Anisoft does
+        let k_norm = if mean > 0.0 {
             [k_raw[0] / mean, k_raw[1] / mean, k_raw[2] / mean]
         } else {
             k_raw
@@ -92,7 +94,7 @@ impl Axes {
             k_norm,
             vecs,
             dec_inc: [dec_inc(vecs[0]), dec_inc(vecs[1]), dec_inc(vecs[2])],
-            shape: Shape::from_k(k_norm),
+            shape: if mean > 0.0 { Shape::from_k(k_norm) } else { None },
         }
     }
 }

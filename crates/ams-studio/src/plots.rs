@@ -1,9 +1,10 @@
 //! The four plots of the main window, drawn directly with egui's painter.
 
 use crate::util::SafeClamp;
+use ams_core::alteration::{K1Class, SwirZone, F_CRITICAL, SUB_F_CRITICAL};
 use ams_core::density::project;
-use ams_core::params::{N_PARAMS, PARAM_LABELS};
-use egui::{Align2, Color32, FontId, Modifiers, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, Vec2};
+use ams_core::params::{N_PARAMS, PARAM_LABELS, PHASE_ANGLE};
+use egui::{Align2, Color32, FontId, Key, Modifiers, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, Vec2};
 
 #[derive(Clone, Debug)]
 pub struct Pt {
@@ -84,7 +85,7 @@ pub(crate) fn paint_band(ui: &Ui, clip: Rect, r: Rect, th: &Theme) {
 /// plunge, foliation dip and dip direction), which are angles and can be 0 or negative, nor for the shape parameters T
 /// and U, which run from -1 to 1.
 pub fn log_makes_sense(param: usize) -> bool {
-    !matches!(param, 5 | 6 | 12..=17 | 31..=33 | 35 | 36)
+    !matches!(param, 5 | 6 | 12..=17 | 31..=33 | 35 | 36 | 37)
 }
 
 /// One plot axis: which parameter, optional fixed range, linear or log10.
@@ -400,6 +401,10 @@ fn handle_zoom(ui: &Ui, resp: &Response, plot: Rect, view: &mut ZoomView) {
 
 /// A small label box next to a marker (Alt + hover), kept inside `bounds`.
 pub(crate) fn label_box(pa: &egui::Painter, bounds: Rect, at: Pos2, text: String, th: &Theme) {
+    label_box_r(pa, bounds, at, 7.5, text, th);
+}
+
+pub(crate) fn label_box_r(pa: &egui::Painter, bounds: Rect, at: Pos2, ring_radius: f32, text: String, th: &Theme) {
     let galley = pa.layout_no_wrap(text, FontId::proportional(12.5), th.ink());
     let size = galley.size() + Vec2::new(12.0, 6.0);
     let mut pos = at + Vec2::new(11.0, -size.y - 6.0);
@@ -408,7 +413,7 @@ pub(crate) fn label_box(pa: &egui::Painter, bounds: Rect, at: Pos2, text: String
     let r = Rect::from_min_size(pos, size);
     pa.rect(r, 4.0, th.canvas(), Stroke::new(1.0, th.line()), egui::StrokeKind::Inside);
     pa.galley(pos + Vec2::new(6.0, 3.0), galley, th.ink());
-    pa.circle_stroke(at, 7.5, Stroke::new(1.6, th.accent));
+    pa.circle_stroke(at, ring_radius, Stroke::new(1.6, th.accent));
 }
 
 struct Frame2D {
@@ -501,22 +506,61 @@ fn draw_axes_ex(ui: &Ui, outer: Rect, x: (f64, f64), y: (f64, f64), xlabel: &str
 }
 
 fn marker(pa: &egui::Painter, c: Pos2, shape: u8, size: f32, fill: Color32, outline: Color32, selected: bool) {
+    marker_ex(pa, c, shape, size, fill, outline, 0.8, selected, false)
+}
+
+/// [`marker`] with the width of the outline given.
+fn marker_w(pa: &egui::Painter, c: Pos2, shape: u8, size: f32, fill: Color32, outline: Color32, width: f32, selected: bool) {
+    marker_ex(pa, c, shape, size, fill, outline, width, selected, false)
+}
+
+fn dashed_outline(th: &Theme) -> Color32 {
+    if th.dark { Color32::from_rgb(210, 216, 224) } else { th.edge() }
+}
+
+/// [`marker_w`] with an optional dashed outline (used when a marker fails an F or sub-F test).
+fn marker_ex(pa: &egui::Painter, c: Pos2, shape: u8, size: f32, fill: Color32, outline: Color32, width: f32, selected: bool, dashed: bool) {
     // a selected marker is filled bright yellow, with a wider orange border
-    let st = Stroke::new(if selected { 2.6 } else { 0.8 }, if selected { Color32::from_rgb(255, 140, 0) } else { outline });
+    let w = if selected { 2.6 } else if dashed { width.max(1.15) } else { width };
+    let st = Stroke::new(w, if selected { Color32::from_rgb(255, 140, 0) } else { outline });
     let fill = if selected { Color32::from_rgb(255, 235, 0) } else { fill };
     let s = if selected { size * 1.35 } else { size };
+    let (dash, gap) = (2.6 * (s / 5.0).clamp(0.75, 1.5), 2.0 * (s / 5.0).clamp(0.75, 1.5));
     match shape {
         0 => {
-            pa.rect_filled(Rect::from_center_size(c, Vec2::splat(s * 1.7)), 0.0, fill);
-            pa.rect_stroke(Rect::from_center_size(c, Vec2::splat(s * 1.7)), 0.0, st, egui::StrokeKind::Middle);
+            let r = Rect::from_center_size(c, Vec2::splat(s * 1.7));
+            pa.rect_filled(r, 0.0, fill);
+            if dashed {
+                let loop_pts = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+                pa.extend(Shape::dashed_line(&loop_pts, st, dash, gap));
+            } else {
+                pa.rect_stroke(r, 0.0, st, egui::StrokeKind::Middle);
+            }
         }
         1 => {
             let pts = vec![Pos2::new(c.x, c.y - s * 1.05), Pos2::new(c.x + s * 1.0, c.y + s * 0.8), Pos2::new(c.x - s * 1.0, c.y + s * 0.8)];
-            pa.add(Shape::convex_polygon(pts, fill, st));
+            if dashed {
+                let mut loop_pts = pts.clone();
+                loop_pts.push(pts[0]);
+                pa.add(Shape::convex_polygon(pts, fill, Stroke::NONE));
+                pa.extend(Shape::dashed_line(&loop_pts, st, dash, gap));
+            } else {
+                pa.add(Shape::convex_polygon(pts, fill, st));
+            }
         }
         _ => {
             pa.circle_filled(c, s, fill);
-            pa.circle_stroke(c, s, st);
+            if dashed {
+                let ring: Vec<Pos2> = (0..=24)
+                    .map(|k| {
+                        let a = std::f32::consts::TAU * k as f32 / 24.0;
+                        Pos2::new(c.x + s * a.cos(), c.y + s * a.sin())
+                    })
+                    .collect();
+                pa.extend(Shape::dashed_line(&ring, st, dash, gap));
+            } else {
+                pa.circle_stroke(c, s, st);
+            }
         }
     }
 }
@@ -534,6 +578,222 @@ pub struct StereoOpts {
     pub foliation: bool,
     /// Planes entered by hand: great circles drawn below the data (empty unless the net is geographic).
     pub planes: Vec<PlaneDraw>,
+    /// K1 class of every record (indexed by record), when K1 is coloured against the host fabric.
+    pub k1_class: Option<Vec<K1Class>>,
+    /// Non-magnetic SWIR 5-zone legend counts and criteria note for the circled (i).
+    pub swir5: Option<SwirLegend>,
+}
+
+/// Counts and criteria text for the SWIR 5-zone alteration overlay on a plot.
+#[derive(Clone, Debug)]
+pub struct SwirLegend {
+    pub items: Vec<(SwirZone, usize)>,
+    pub zones: Vec<Option<SwirZone>>,
+    pub note: String,
+}
+
+/// Number keys 1..=9 held on the keyboard, mapped dynamically to the 1-based position of `items` in the legend.
+pub fn legend_zone_keys(ui: &Ui, items: &[(SwirZone, usize)]) -> Option<Vec<SwirZone>> {
+    const KEYS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+    let wanted: Vec<SwirZone> = ui.input(|i| {
+        items.iter().take(KEYS.len()).enumerate().filter_map(|(k, (z, _))| i.key_down(KEYS[k]).then_some(*z)).collect()
+    });
+    (!wanted.is_empty()).then_some(wanted)
+}
+
+fn swir_allows(sw: Option<&SwirLegend>, wanted: Option<&[SwirZone]>, idx: usize) -> bool {
+    let Some(w) = wanted else { return true };
+    sw.and_then(|s| s.zones.get(idx).copied().flatten()).map_or(false, |z| w.contains(&z))
+}
+
+/// Horizontal zone colour key drawn below Scatter / Line / Polar plots when SWIR classification and Legend are on.
+pub fn swir_legend_bar(ui: &Ui, rect: Rect, items: &[(SwirZone, usize)], th: &Theme) {
+    let pa = ui.painter_at(rect.expand(4.0));
+    let font = FontId::proportional(10.0);
+    let mut widths: Vec<f32> = Vec::with_capacity(items.len());
+    let mut labels: Vec<String> = Vec::with_capacity(items.len());
+    for (k, (z, n)) in items.iter().enumerate() {
+        let lbl = format!("{}: {} (n={n})", k + 1, z.label());
+        let w = pa.layout_no_wrap(lbl.clone(), font.clone(), th.ink()).size().x + 20.0;
+        labels.push(lbl);
+        widths.push(w);
+    }
+    let draw_row = |range: std::ops::Range<usize>, y: f32| {
+        let total: f32 = widths[range.clone()].iter().sum();
+        let mut x = (rect.center().x - total / 2.0).max(rect.min.x + 6.0);
+        for k in range {
+            if x + 12.0 > rect.max.x {
+                break;
+            }
+            let [r, g, b] = items[k].0.rgb();
+            marker(&pa, Pos2::new(x + 5.0, y), 2, 3.8, th.soft(Color32::from_rgb(r, g, b)), th.edge(), false);
+            pa.text(Pos2::new(x + 12.0, y), Align2::LEFT_CENTER, &labels[k], font.clone(), th.ink());
+            x += widths[k];
+        }
+    };
+    let total: f32 = widths.iter().sum();
+    if total <= rect.width() - 8.0 || items.len() <= 1 {
+        draw_row(0..items.len(), rect.center().y);
+    } else {
+        let split = (items.len() + 1) / 2;
+        draw_row(0..split, rect.min.y + 6.5);
+        draw_row(split..items.len(), rect.max.y - 6.5);
+    }
+}
+
+/// The colours of the three K1 classes on the stereonet (fill, outline, outline width), from the theme's K1 colour: pale in the
+/// cluster, full with a dark outline when turned within the foliation, dark with a cyan outline when off the foliation.
+pub fn k1_class_style(class: K1Class, k1: Color32, dark: bool) -> Option<(Color32, Color32, f32)> {
+    use K1Class::*;
+    let mix = |a: Color32, b: Color32, t: f32| {
+        let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+        Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+    };
+    match class {
+        Cluster => Some((mix(k1, if dark { Color32::from_gray(40) } else { Color32::WHITE }, 0.6), mix(k1, Color32::BLACK, 0.2), 0.8)),
+        InPlane => Some((k1, Color32::BLACK, 1.3)),
+        OffPlane => Some((mix(k1, Color32::BLACK, 0.55), if dark { Color32::from_rgb(64, 216, 236) } else { Color32::from_rgb(0, 168, 196) }, 1.6)),
+        Unresolved => None,
+    }
+}
+
+/// The K1 classes a selection is limited to while the keys 1 (cluster), 2 (within the foliation) and 3 (off the foliation)
+/// are held; `None` when none is held.
+pub fn k1_class_keys(ui: &Ui) -> Option<[bool; 3]> {
+    let k = ui.input(|i| [i.key_down(Key::Num1), i.key_down(Key::Num2), i.key_down(Key::Num3)]);
+    k.iter().any(|&x| x).then_some(k)
+}
+
+/// Does a K1 of class `c` belong to the classes held (`keys` from [`k1_class_keys`])?
+pub fn k1_class_taken(c: K1Class, keys: [bool; 3]) -> bool {
+    match c {
+        K1Class::Cluster => keys[0],
+        K1Class::InPlane => keys[1],
+        K1Class::OffPlane => keys[2],
+        K1Class::Unresolved => false,
+    }
+}
+
+/// Indices of the F-test (overall, K1 vs K2, K2 vs K3) in the parameter list.
+const FTEST_F: usize = 18;
+const FTEST_F12: usize = 19;
+const FTEST_F23: usize = 20;
+
+fn fails_ftest(v: f64, critical: f64) -> bool {
+    v.is_finite() && v > 0.0 && v < critical
+}
+
+/// Failing F / sub-F tests for `p`: `(label, recorded_value, critical_value)`.
+/// When `axis` is given (`0` = K1, `1` = K2, `2` = K3), only the tests governing that axis are checked (`F` + `F12` for K1,
+/// `F` + `F23` for K3, all three for K2). When `axis` is `None` (specimen-level plots), all three tests are checked.
+pub fn ftest_failures(p: &Pt, axis: Option<usize>) -> Vec<(&'static str, f64, f64)> {
+    let mut out = vec![];
+    if fails_ftest(p.vals[FTEST_F], F_CRITICAL) {
+        out.push(("F", p.vals[FTEST_F], F_CRITICAL));
+    }
+    if matches!(axis, None | Some(0) | Some(1)) && fails_ftest(p.vals[FTEST_F12], SUB_F_CRITICAL) {
+        out.push(("F12", p.vals[FTEST_F12], SUB_F_CRITICAL));
+    }
+    if matches!(axis, None | Some(1) | Some(2)) && fails_ftest(p.vals[FTEST_F23], SUB_F_CRITICAL) {
+        out.push(("F23", p.vals[FTEST_F23], SUB_F_CRITICAL));
+    }
+    out
+}
+
+pub fn fails_f_or_sub_f(p: &Pt, axis: Option<usize>) -> bool {
+    !ftest_failures(p, axis).is_empty()
+}
+
+pub fn ftest_failure_reason(p: &Pt, axis: Option<usize>) -> Option<String> {
+    let fails = ftest_failures(p, axis);
+    if fails.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = fails.into_iter().map(|(name, v, c)| format!("{name}: {v:.2} < {c:.4}")).collect();
+    Some(format!("fails {}", parts.join(", ")))
+}
+
+fn alt_label(mut base: String, p: &Pt, axis: Option<usize>) -> String {
+    if let Some(reason) = ftest_failure_reason(p, axis) {
+        base.push('\n');
+        base.push_str(&reason);
+    }
+    base
+}
+
+/// Does this cube fail the F12 test (K1 and K2 not told apart)? A value of 0 means no F-test was recorded (an imported
+/// table without one), not a failure.
+pub fn fails_f12(p: &Pt) -> bool {
+    fails_ftest(p.vals[FTEST_F12], SUB_F_CRITICAL)
+}
+
+/// Overall F-test filter held on the keyboard while drag-selecting:
+/// `Some(true)` when `F` is held (F-test passing, `F >= F_CRITICAL`),
+/// `Some(false)` when `F + Shift` is held (F-test failing, `0 < F < F_CRITICAL`),
+/// `None` when `F` is not held (or `Ctrl`/`Cmd`/`Alt` is held).
+pub fn f_test_band_filter(ui: &Ui) -> Option<bool> {
+    if ui.ctx().egui_wants_keyboard_input() {
+        return None;
+    }
+    ui.input(|i| {
+        if i.modifiers.ctrl || i.modifiers.command || i.modifiers.alt || !i.key_down(Key::F) {
+            None
+        } else {
+            Some(!i.modifiers.shift)
+        }
+    })
+}
+
+pub fn main_f_matches(f: f64, want_pass: bool) -> bool {
+    if want_pass {
+        f.is_finite() && f >= F_CRITICAL
+    } else {
+        fails_ftest(f, F_CRITICAL)
+    }
+}
+
+pub fn f_test_allows(p: &Pt, want_pass: Option<bool>) -> bool {
+    want_pass.map_or(true, |pass| main_f_matches(p.vals[FTEST_F], pass))
+}
+
+/// The text behind the (i) at the bottom right of the stereonet: which of the cubes shown drop out of the other plots, and
+/// how many fail F12 (the key 4 selection).
+pub fn net_note(pts: &[Pt]) -> String {
+    let undefined: Vec<&Pt> = pts.iter().filter(|p| !p.vals[5].is_finite()).collect();
+    let neg = undefined.iter().filter(|p| !(p.vals[0] > 0.0)).count();
+    let k3 = undefined.len() - neg;
+    let mut s = if undefined.is_empty() {
+        format!("Every cube shown (n={}) has its shape parameters, so none is missing from the other plots.", pts.len())
+    } else {
+        let mut why = vec![];
+        if k3 > 0 {
+            why.push(format!("K3 \u{2264} 0 (n={k3}): one principal susceptibility is negative (Anisoft writes T = -2)"));
+        }
+        if neg > 0 {
+            why.push(format!("Km \u{2264} 0 (n={neg})"));
+        }
+        format!(
+            "Not shown in the other plots (n={}): L, F, P, Pj, T, U, Q and E are blank for these cubes, so they are missing from \
+             every scatter plot, histogram and polar plot that uses one of them. Their axes are still on this net.\n  {}",
+            undefined.len(),
+            why.join("\n  ")
+        )
+    };
+    let f12 = pts.iter().filter(|p| fails_f12(p)).count();
+    s += &format!(
+        "\n\nF12 fails (n={f12}): F12 below {SUB_F_CRITICAL}, so K1 and K2 are not told apart. They are plotted like the others; hold 4 \
+         while selecting to take only these.\n\nSelect by main F-test (across all panes): hold F while dragging for passing cubes, or F + Shift for failing cubes."
+    );
+    s
+}
+
+fn k1_class_name(c: K1Class) -> &'static str {
+    match c {
+        K1Class::Cluster => "in the cluster",
+        K1Class::InPlane => "within the foliation",
+        K1Class::OffPlane => "off the foliation",
+        K1Class::Unresolved => "not resolved",
+    }
 }
 
 /// A plane drawn as a great circle: dip direction and dip in degrees, its colour and the comment next to it.
@@ -599,7 +859,21 @@ pub fn plane_circle(dip_dir: f64, dip: f64) -> Vec<(f64, f64)> {
 pub fn stereonet(ui: &mut Ui, rect: Rect, pts: &[Pt], opts: &StereoOpts, th: &Theme, label: &str, view: &mut NetView) -> PlotOut {
     let resp = ui.interact(rect, ui.scope_id().with("stereo"), Sense::click_and_drag());
     let mods = ui.input(|i| i.modifiers);
-    let mask = axis_mask(mods);
+    // keys 1 / 2 / 3 held: only K1 markers of those classes (when K1 is coloured by class)
+    let class_keys = opts.k1_class.as_ref().and_then(|_| k1_class_keys(ui));
+    let swir_keys = if opts.k1_class.is_none() { opts.swir5.as_ref().and_then(|sw| legend_zone_keys(ui, &sw.items)) } else { None };
+    let f_key = f_test_band_filter(ui);
+    let mask = if class_keys.is_some() {
+        [true, false, false]
+    } else if f_key.is_some() && !mods.ctrl && !mods.command && !mods.alt {
+        [true; 3]
+    } else {
+        axis_mask(mods)
+    };
+    let class_of = |idx: usize| opts.k1_class.as_ref().and_then(|v| v.get(idx).copied());
+    let takes = |idx: usize, a: usize| a != 0 || class_keys.map_or(true, |k| class_of(idx).map_or(false, |c| k1_class_taken(c, k)));
+    // key 4 held: only the cubes that fail F12 (disabled while SWIR zone keys are held, where 4 selects zone 4)
+    let f12_key = swir_keys.is_none() && ui.input(|i| i.key_down(Key::Num4));
     // zoom (Ctrl + scroll, or a pinch) about the pointer; plain scroll and middle-drag pan a zoomed net
     if resp.hovered() {
         if let Some(h) = resp.hover_pos() {
@@ -739,8 +1013,13 @@ pub fn stereonet(ui: &mut Ui, rect: Rect, pts: &[Pt], opts: &StereoOpts, th: &Th
                 let (x, y) = project(p.di[a].0, p.di[a].1);
                 let s = Pos2::new(c.x + x as f32 * r, c.y - y as f32 * r);
                 let fill = p.color.map(|c| th.soft(c)).unwrap_or(th.k_colors[a]);
+                let styled = if a == 0 { class_of(p.idx).and_then(|c| k1_class_style(c, th.k_colors[0], th.dark)) } else { None };
                 if opts.data || p.selected {
-                    marker(&pa, s, a as u8, opts.size, fill, th.edge(), p.selected);
+                    let fails = fails_f_or_sub_f(p, Some(a));
+                    match styled {
+                        Some((f, o, w)) => marker_ex(&pa, s, 0, opts.size, f, o, w, p.selected, fails),
+                        None => marker_ex(&pa, s, a as u8, opts.size, fill, if fails { dashed_outline(th) } else { th.edge() }, 0.8, p.selected, fails),
+                    }
                 }
                 if let Some(h) = hover {
                     let d = s.distance(h);
@@ -748,7 +1027,7 @@ pub fn stereonet(ui: &mut Ui, rect: Rect, pts: &[Pt], opts: &StereoOpts, th: &Th
                         nearest = Some((d, pi, a, s));
                     }
                 }
-                if !mask[a] {
+                if !mask[a] || !takes(p.idx, a) || !swir_allows(opts.swir5.as_ref(), swir_keys.as_deref(), p.idx) || (f12_key && !fails_f12(p)) || !f_test_allows(p, f_key) {
                     continue;
                 }
                 if let Some(h) = hover {
@@ -771,6 +1050,27 @@ pub fn stereonet(ui: &mut Ui, rect: Rect, pts: &[Pt], opts: &StereoOpts, th: &Th
             marker(&pa, Pos2::new(rect.min.x + 18.0, y), a as u8, 4.0, th.k_colors[a], th.edge(), false);
             pa.text(Pos2::new(rect.min.x + 32.0, y), Align2::LEFT_CENTER, *name, f.clone(), th.ink());
         }
+        // the K1 classes, with their counts among the shown points, above the axes
+        if let Some(cls) = &opts.k1_class {
+            for (k, c) in [K1Class::Cluster, K1Class::InPlane, K1Class::OffPlane].into_iter().enumerate() {
+                let n = pts.iter().filter(|p| cls.get(p.idx) == Some(&c)).count();
+                let y = rect.max.y - 54.0 - (3 - k) as f32 * 15.0 + 8.0;
+                if let Some((fl, o, w)) = k1_class_style(c, th.k_colors[0], th.dark) {
+                    marker_w(&pa, Pos2::new(rect.min.x + 18.0, y), 0, 4.0, fl, o, w, false);
+                }
+                pa.text(Pos2::new(rect.min.x + 32.0, y), Align2::LEFT_CENTER, format!("K1 {} (n={n})  key {}", ["cluster", "in foliation", "off foliation"][k], k + 1), f.clone(), th.ink());
+            }
+        }
+        // the SWIR 5-zone swatches, above the axes (and above K1 classes when both are shown)
+        if let Some(sw) = &opts.swir5 {
+            let extra = if opts.k1_class.is_some() { 45.0 } else { 0.0 };
+            for (k, (z, n)) in sw.items.iter().enumerate() {
+                let y = rect.max.y - 54.0 - extra - (sw.items.len() - k) as f32 * 15.0 + 8.0;
+                let [r, g, b] = z.rgb();
+                marker(&pa, Pos2::new(rect.min.x + 18.0, y), 2, 4.0, th.soft(Color32::from_rgb(r, g, b)), th.edge(), false);
+                pa.text(Pos2::new(rect.min.x + 32.0, y), Align2::LEFT_CENTER, format!("{} (n={n})  key {}", z.label(), k + 1), f.clone(), th.ink());
+            }
+        }
     }
     let mut out = PlotOut::default();
     if let Some(l) = live {
@@ -784,17 +1084,11 @@ pub fn stereonet(ui: &mut Ui, rect: Rect, pts: &[Pt], opts: &StereoOpts, th: &Th
     if mods.alt {
         if let Some((_, pi, a, s)) = nearest {
             let p = &pts[pi];
-            let text = format!("{}  K{}", p.name, a + 1);
-            let font = FontId::proportional(12.5);
-            let galley = pa.layout_no_wrap(text, font, th.ink());
-            let size = galley.size() + Vec2::new(12.0, 6.0);
-            let mut pos = s + Vec2::new(11.0, -size.y - 6.0);
-            pos.x = pos.x.min(rect.max.x - size.x - 2.0).max(rect.min.x + 2.0);
-            pos.y = pos.y.max(rect.min.y + 2.0).min(rect.max.y - size.y - 2.0);
-            let box_rect = Rect::from_min_size(pos, size);
-            pa.rect(box_rect, 4.0, th.canvas(), Stroke::new(1.0, th.line()), egui::StrokeKind::Inside);
-            pa.galley(pos + Vec2::new(6.0, 3.0), galley, th.ink());
-            pa.circle_stroke(s, opts.size + 3.5, Stroke::new(1.6, th.accent));
+            let base = match (a, class_of(p.idx)) {
+                (0, Some(c)) => format!("{}  K1 {}", p.name, k1_class_name(c)),
+                _ => format!("{}  K{}", p.name, a + 1),
+            };
+            label_box_r(&pa, rect, s, opts.size + 3.5, alt_label(base, p, Some(a)), th);
             labelled = true;
         }
     }
@@ -810,9 +1104,15 @@ pub fn stereonet(ui: &mut Ui, rect: Rect, pts: &[Pt], opts: &StereoOpts, th: &Th
         }
     }
     let _ = labelled;
+    let mut note = net_note(pts);
+    if let Some(sw) = &opts.swir5 {
+        note.push_str("\n\n");
+        note.push_str(&sw.note);
+    }
+    fit_info_icon(ui, &pa, rect, th, &format!("net-note-{label}"), note);
     if view.is_zoomed() {
         pa.text(
-            Pos2::new(rect.max.x - 8.0, rect.max.y - 8.0),
+            Pos2::new(rect.max.x - 30.0, rect.max.y - 8.0),
             Align2::RIGHT_BOTTOM,
             format!("zoom \u{d7}{:.1}   Esc resets", view.zoom),
             FontId::proportional(11.0),
@@ -834,6 +1134,9 @@ pub fn stereonet(ui: &mut Ui, rect: Rect, pts: &[Pt], opts: &StereoOpts, th: &Th
 
 /// Index of the deviatoric susceptibility K' in the parameter list.
 pub const KPRIME: usize = 34;
+
+/// Critical phase angle (deg) from Hrouda (2022), separating pure in-phase / low-loss from out-of-phase behaviour.
+pub const HROUDA_PHASE_ANGLE: f64 = 1.0;
 
 /// The parameters in SI that are printed divided by a power of ten: Kmean and K'.
 fn is_si(param: usize) -> bool {
@@ -876,23 +1179,51 @@ fn mineral_marks(cfg: &AxisCfg, pts: &[Pt], scale: f64) -> Vec<(&'static str, f6
         .collect()
 }
 
-/// Dotted lines across the plot at the mineral K' values, each named; `vertical` when the K' axis runs along x.
-fn mineral_lines(pa: &egui::Painter, f: &Frame2D, th: &Theme, marks: &[(&'static str, f64, f64)], vertical: bool) {
+/// One named reference line across a 2D plot axis.
+struct RefMark {
+    label: String,
+    at: f64,
+    strong: bool,
+}
+
+/// Reference lines for one axis: pure-mineral K' marks on `K_prime*`, and the 1 deg threshold (Hrouda 2022) on `Phase_Angle*`.
+fn axis_marks(cfg: &AxisCfg, pts: &[Pt], scale: f64) -> Vec<RefMark> {
+    if cfg.param == KPRIME {
+        mineral_marks(cfg, pts, scale)
+            .into_iter()
+            .map(|(name, k, at)| RefMark { label: format!("{name}  K' {k:.2E}"), at, strong: false })
+            .collect()
+    } else if cfg.param == PHASE_ANGLE {
+        let at = if cfg.log { HROUDA_PHASE_ANGLE.log10() } else { HROUDA_PHASE_ANGLE * scale };
+        vec![RefMark { label: "1\u{00b0} (Hrouda 2022)".into(), at, strong: true }]
+    } else {
+        vec![]
+    }
+}
+
+/// Dashed reference lines across the plot, each labelled; `vertical` when the axis runs along x.
+fn ref_lines(pa: &egui::Painter, f: &Frame2D, th: &Theme, marks: &[RefMark], vertical: bool) {
     let font = FontId::proportional(10.5);
-    for (i, (name, k, c)) in marks.iter().enumerate() {
-        let (a, b) = if vertical { (f.to_screen(*c, f.y.0), f.to_screen(*c, f.y.1)) } else { (f.to_screen(f.x.0, *c), f.to_screen(f.x.1, *c)) };
-        let inside = if vertical { *c >= f.x.0 && *c <= f.x.1 } else { *c >= f.y.0 && *c <= f.y.1 };
+    for (i, m) in marks.iter().enumerate() {
+        let (a, b) = if vertical { (f.to_screen(m.at, f.y.0), f.to_screen(m.at, f.y.1)) } else { (f.to_screen(f.x.0, m.at), f.to_screen(f.x.1, m.at)) };
+        let inside = if vertical { m.at >= f.x.0 && m.at <= f.x.1 } else { m.at >= f.y.0 && m.at <= f.y.1 };
         if !inside {
             continue;
         }
-        pa.extend(Shape::dashed_line(&[a, b], Stroke::new(1.0, th.faint()), 3.0, 3.0));
-        let text = format!("{name}  K' {k:.2E}");
-        if vertical {
-            // staggered, so neighbouring labels do not sit on each other
-            pa.text(Pos2::new(a.x + 3.0, f.plot.min.y + 3.0 + 12.0 * (i % 3) as f32), Align2::LEFT_TOP, text, font.clone(), th.faint());
+        let (col, width, dash) = if m.strong { (th.line(), 1.2, 5.0) } else { (th.faint(), 1.0, 3.0) };
+        pa.extend(Shape::dashed_line(&[a, b], Stroke::new(width, col), dash, 3.0));
+        let galley = pa.layout_no_wrap(m.label.clone(), font.clone(), col);
+        let sz = galley.size();
+        let pos = if vertical {
+            // staggered vertically; flip left of the line when near the right edge so the label stays inside the plot
+            let y = f.plot.min.y + 3.0 + 12.0 * (i % 3) as f32;
+            let x = if a.x + 3.0 + sz.x <= f.plot.max.x - 2.0 { a.x + 3.0 } else { (a.x - 3.0 - sz.x).max(f.plot.min.x + 2.0) };
+            Pos2::new(x, y)
         } else {
-            pa.text(Pos2::new(f.plot.min.x + 4.0, a.y - 1.0), Align2::LEFT_BOTTOM, text, font.clone(), th.faint());
-        }
+            let y = if a.y - 1.0 - sz.y >= f.plot.min.y + 2.0 { a.y - 1.0 - sz.y } else { a.y + 2.0 };
+            Pos2::new(f.plot.min.x + 4.0, y)
+        };
+        pa.galley(pos, galley, col);
     }
 }
 
@@ -933,9 +1264,9 @@ pub fn histogram(ui: &mut Ui, rect: Rect, pts: &[Pt], bins: usize, cfg: &AxisCfg
     let exp = scale_exp(cfg.param, pts.iter().map(|p| p.vals[cfg.param]));
     let scale = if cfg.log { 1.0 } else { 10f64.powi(-exp) };
     let (vals, hidden) = axis_values(pts, cfg, scale);
-    let marks = mineral_marks(cfg, pts, scale);
+    let marks = axis_marks(cfg, pts, scale);
     let mut all: Vec<f64> = vals.iter().map(|v| v.1).collect();
-    all.extend(marks.iter().map(|m| m.2));
+    all.extend(marks.iter().map(|m| m.at));
     let (mut lo, mut hi) = axis_range(cfg, &all, scale, 0.0);
     if (hi - lo).abs() < 1e-30 {
         lo -= 0.5;
@@ -973,7 +1304,7 @@ pub fn histogram(ui: &mut Ui, rect: Rect, pts: &[Pt], bins: usize, cfg: &AxisCfg
             out.hover = Some(format!("{} = {:.3E}   N = {n}", cfg.label(), shown));
         }
     }
-    mineral_lines(&ui.painter_at(f.plot), &f, th, &marks, true);
+    ref_lines(&ui.painter_at(f.plot), &f, th, &marks, true);
     out
 }
 
@@ -1027,32 +1358,40 @@ fn draw_fit(pa: &egui::Painter, f: &Frame2D, fit: Option<&ams_core::curvefit::Be
     }
 }
 
-/// Colours of the two clusters, from the lower X up.
-const CLUSTER_COL: [Color32; 2] = [Color32::from_rgb(43, 108, 176), Color32::from_rgb(221, 138, 29)];
+/// Colours of the clusters, from the lower X up.
+const CLUSTER_COL: [Color32; 6] = [
+    Color32::from_rgb(43, 108, 176),
+    Color32::from_rgb(221, 138, 29),
+    Color32::from_rgb(30, 150, 140),
+    Color32::from_rgb(130, 80, 170),
+    Color32::from_rgb(200, 70, 120),
+    Color32::from_rgb(140, 110, 60),
+];
 
-/// The mixtures of one and two clusters of the pairs shown (the one-cluster fit is for the AIC / BIC comparison).
+/// The mixture of the chosen number of clusters of the pairs shown, and the one-cluster fit for the AIC / BIC comparison.
 #[derive(Clone)]
 struct GmmPair {
-    two: ams_core::gmm::Gmm,
+    main: ams_core::gmm::Gmm,
     one: Option<ams_core::gmm::Gmm>,
 }
 
 /// The mixture, kept between frames (the fit takes about 60 ms) and redone only when the values change.
-fn cached_gmm(ui: &Ui, salt: &str, xv: &[f64], yv: &[f64]) -> Option<GmmPair> {
+fn cached_gmm(ui: &Ui, salt: &str, k: usize, xv: &[f64], yv: &[f64]) -> Option<GmmPair> {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     xv.len().hash(&mut h);
     for v in xv.iter().chain(yv) {
         v.to_bits().hash(&mut h);
     }
+    k.hash(&mut h);
     let sig = h.finish();
-    let id = ui.scope_id().with(("gmm2", salt));
+    let id = ui.scope_id().with(("gmm", salt));
     if let Some((s, g)) = ui.data(|d| d.get_temp::<(u64, Option<GmmPair>)>(id)) {
         if s == sig {
             return g;
         }
     }
-    let g = ams_core::gmm::fit_log_log(xv, yv, 2).map(|two| GmmPair { two, one: ams_core::gmm::fit_log_log(xv, yv, 1) });
+    let g = ams_core::gmm::fit_log_log(xv, yv, k).map(|main| GmmPair { main, one: ams_core::gmm::fit_log_log(xv, yv, 1) });
     ui.data_mut(|d| d.insert_temp(id, (sig, g.clone())));
     g
 }
@@ -1062,14 +1401,14 @@ fn cached_gmm(ui: &Ui, salt: &str, xv: &[f64], yv: &[f64]) -> Option<GmmPair> {
 fn draw_gmm(pa: &egui::Painter, f: &Frame2D, th: &Theme, g: Option<&GmmPair>, spec: &ScatterSpec, scales: (f64, f64)) -> String {
     let (xsc, ysc) = scales;
     let Some(g) = g else {
-        return "Gaussian mixture: needs 20 points with both values above 0.".to_string();
+        return format!("Gaussian mixture, {} clusters: needs {} points with both values above 0.", spec.gmm_k.clamp(2, CLUSTER_COL.len()), 10 * spec.gmm_k.clamp(2, CLUSTER_COL.len()));
     };
     let tx = |lx: f64| if spec.x.log { lx } else { 10f64.powf(lx) * xsc };
     let ty = |ly: f64| if spec.y.log { ly } else { 10f64.powf(ly) * ysc };
     let clip = pa.with_clip_rect(f.plot);
-    let m = &g.two;
+    let m = &g.main;
     for j in 0..m.k() {
-        let col = CLUSTER_COL[j.min(1)];
+        let col = CLUSTER_COL[j.min(CLUSTER_COL.len() - 1)];
         for (ns, dashed) in [(1.0, false), (2.0, true)] {
             let line: Vec<Pos2> = m.ellipse(j, ns, 90).iter().map(|p| f.to_screen(tx(p[0]), ty(p[1]))).collect();
             if dashed {
@@ -1084,7 +1423,7 @@ fn draw_gmm(pa: &egui::Painter, f: &Frame2D, th: &Theme, g: Option<&GmmPair>, sp
         clip.line_segment([c + Vec2::new(-5.0, 5.0), c + Vec2::new(5.0, -5.0)], s);
     }
     let (xn, yn) = (spec.x.label(), spec.y.label());
-    let mut text = String::from("Gaussian mixture, 2 clusters (log-log):");
+    let mut text = format!("Gaussian mixture, {} clusters (log-log):", m.k());
     for j in 0..m.k() {
         text += &format!("\n{}: {:.0} %   {xn} {:.1e}   {yn} {:.1e}", j + 1, m.weights[j] * 100.0, 10f64.powf(m.means[j][0]), 10f64.powf(m.means[j][1]));
     }
@@ -1116,8 +1455,12 @@ pub struct ScatterSpec<'a> {
     pub sort_x: bool,
     /// Draw the bent power law fitted to the points (log-log, whatever the axes are).
     pub fit: bool,
-    /// Draw a Gaussian mixture of two clusters fitted to the points (log-log) and colour the points by cluster.
+    /// Draw a Gaussian mixture fitted to the points (log-log) and colour the points by cluster.
     pub gmm: bool,
+    /// The number of clusters of the mixture.
+    pub gmm_k: usize,
+    /// Non-magnetic SWIR 5-zone alteration criteria note (points already carry the zone colours when active).
+    pub swir5: Option<&'a SwirLegend>,
     pub salt: &'a str,
 }
 
@@ -1132,9 +1475,9 @@ pub fn scatter(ui: &mut Ui, rect: Rect, pts: &[Pt], spec: &ScatterSpec, size: f3
     }
     let xs: Vec<(usize, f64, f64)> = xs_.iter().filter_map(|(i, x)| ymap.get(i).map(|y| (*i, *x, *y))).collect();
     let (xsc, ysc) = (if spec.x.log { 1.0 } else { 10f64.powi(-xexp) }, if spec.y.log { 1.0 } else { 10f64.powi(-yexp) });
-    let (xm, ym) = (mineral_marks(spec.x, pts, xsc), mineral_marks(spec.y, pts, ysc));
-    let xr = axis_range(spec.x, &xs.iter().map(|v| v.1).chain(xm.iter().map(|m| m.2)).collect::<Vec<_>>(), xsc, 0.06);
-    let yr = axis_range(spec.y, &xs.iter().map(|v| v.2).chain(ym.iter().map(|m| m.2)).collect::<Vec<_>>(), ysc, 0.06);
+    let (xm, ym) = (axis_marks(spec.x, pts, xsc), axis_marks(spec.y, pts, ysc));
+    let xr = axis_range(spec.x, &xs.iter().map(|v| v.1).chain(xm.iter().map(|m| m.at)).collect::<Vec<_>>(), xsc, 0.06);
+    let yr = axis_range(spec.y, &xs.iter().map(|v| v.2).chain(ym.iter().map(|m| m.at)).collect::<Vec<_>>(), ysc, 0.06);
     // zoom and pan first, so that the axes are drawn for the range that is visible
     let plot0 = plot_rect(rect, spec.y.log);
     let resp = ui.interact(plot0, ui.scope_id().with(spec.salt), Sense::click_and_drag());
@@ -1149,8 +1492,8 @@ pub fn scatter(ui: &mut Ui, rect: Rect, pts: &[Pt], spec: &ScatterSpec, size: f3
     if spec.zero_line && !spec.y.log && yr.0 < 0.0 && yr.1 > 0.0 {
         clip.line_segment([f.to_screen(xr.0, 0.0), f.to_screen(xr.1, 0.0)], Stroke::new(1.2, th.line()));
     }
-    mineral_lines(&clip, &f, th, &xm, true);
-    mineral_lines(&clip, &f, th, &ym, false);
+    ref_lines(&clip, &f, th, &xm, true);
+    ref_lines(&clip, &f, th, &ym, false);
     // what the fits say, for the info icon in the corner
     let mut notes: Vec<String> = vec![];
     if spec.fit {
@@ -1163,13 +1506,16 @@ pub fn scatter(ui: &mut Ui, rect: Rect, pts: &[Pt], spec: &ScatterSpec, size: f3
     let mut cluster: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
     if spec.gmm {
         let (xv, yv): (Vec<f64>, Vec<f64>) = xs.iter().map(|(i, _, _)| (pts[*i].vals[spec.x.param], pts[*i].vals[spec.y.param])).unzip();
-        let g = cached_gmm(ui, spec.salt, &xv, &yv);
+        let g = cached_gmm(ui, spec.salt, spec.gmm_k.clamp(2, CLUSTER_COL.len()), &xv, &yv);
         if let Some(g) = &g {
-            for (&u, &l) in g.two.used.iter().zip(&g.two.labels) {
+            for (&u, &l) in g.main.used.iter().zip(&g.main.labels) {
                 cluster.insert(xs[u].0, l);
             }
         }
         notes.push(draw_gmm(&pa, &f, th, g.as_ref(), spec, (xsc, ysc)));
+    }
+    if let Some(sw) = spec.swir5 {
+        notes.push(sw.note.clone());
     }
     if spec.diagonal {
         // y = x in data units: valid when both axes use the same transformation
@@ -1189,6 +1535,8 @@ pub fn scatter(ui: &mut Ui, rect: Rect, pts: &[Pt], spec: &ScatterSpec, size: f3
         }
     }
     let (live, done) = if resp.dragged_by(egui::PointerButton::Middle) { (None, None) } else { band(ui, &resp, "band") };
+    let swir_keys = if !spec.gmm { spec.swir5.and_then(|sw| legend_zone_keys(ui, &sw.items)) } else { None };
+    let f_key = f_test_band_filter(ui);
     let mut inside: Vec<usize> = vec![];
     let hover = resp.hover_pos();
     let mut best: Option<(f32, usize)> = None;
@@ -1200,7 +1548,12 @@ pub fn scatter(ui: &mut Ui, rect: Rect, pts: &[Pt], spec: &ScatterSpec, size: f3
                 let (a, b) = (f.to_screen(*x, y - sd), f.to_screen(*x, y + sd));
                 clip.line_segment([a, b], Stroke::new(1.0, th.line()));
             }
-            marker(&clip, s, 2, size, cluster.get(i).map(|&l| th.soft(CLUSTER_COL[l.min(1)])).or_else(|| pts[*i].color.map(|c| th.soft(c))).unwrap_or(th.accent), th.edge(), pts[*i].selected);
+            let fails = fails_f_or_sub_f(&pts[*i], None);
+            let fill = cluster.get(i).map(|&l| th.soft(CLUSTER_COL[l.min(CLUSTER_COL.len() - 1)])).or_else(|| pts[*i].color.map(|c| th.soft(c))).unwrap_or(th.accent);
+            marker_ex(&clip, s, 2, size, fill, if fails { dashed_outline(th) } else { th.edge() }, 0.8, pts[*i].selected, fails);
+            if !swir_allows(spec.swir5, swir_keys.as_deref(), pts[*i].idx) || !f_test_allows(&pts[*i], f_key) {
+                continue;
+            }
             if let Some(b) = done {
                 if b.contains(s) {
                     inside.push(pts[*i].idx);
@@ -1236,9 +1589,8 @@ pub fn scatter(ui: &mut Ui, rect: Rect, pts: &[Pt], spec: &ScatterSpec, size: f3
         out.hover = Some(format!("{}   {} = {}   {} = {}", p.name, spec.x.label(), show(spec.x.param), spec.y.label(), show(spec.y.param)));
         // Alt + hover: the sub-specimen ID next to the marker, at once
         if ui.input(|i| i.modifiers.alt) {
-            if let Some((_, _, y)) = xs.iter().find(|(k, _, _)| *k == i) {
-                let x = xs.iter().find(|(k, _, _)| *k == i).map(|v| v.1).unwrap_or(0.0);
-                label_box(&pa, f.plot, f.to_screen(x, *y), p.name.clone(), th);
+            if let Some((_, x, y)) = xs.iter().find(|(k, _, _)| *k == i) {
+                label_box(&pa, f.plot, f.to_screen(*x, *y), alt_label(p.name.clone(), p, None), th);
             }
         }
         if resp.clicked() {
@@ -1281,7 +1633,7 @@ pub fn polar_scale(max_pj: f64, log: bool) -> (Vec<f64>, f64) {
 /// The T / Pj plot as it is usually shown in publications: a wedge of +-45 degrees, T as the angle (T = +1, oblate,
 /// at the top end; T = -1, prolate, at the bottom end; T = 0 along the horizontal axis) and Pj (or P) as the radius
 /// starting at 1 in the corner, linear or logarithmic.
-pub fn polar(ui: &mut Ui, rect: Rect, pts: &[Pt], p_param: usize, log: bool, size: f32, th: &Theme, salt: &str, view: &mut ZoomView) -> PlotOut {
+pub fn polar(ui: &mut Ui, rect: Rect, pts: &[Pt], p_param: usize, log: bool, size: f32, th: &Theme, salt: &str, view: &mut ZoomView, swir5: Option<&SwirLegend>) -> PlotOut {
     let pname = if p_param == 3 { "P" } else { "Pj" };
     // (index, T, Pj): both have to be defined
     let vals: Vec<(usize, f64, f64)> = pts
@@ -1353,13 +1705,19 @@ pub fn polar(ui: &mut Ui, rect: Rect, pts: &[Pt], p_param: usize, log: bool, siz
     pa.text(Pos2::new(rect.min.x + 8.0, rect.min.y + 6.0), Align2::LEFT_TOP, format!("T angle, {pname} radius{}", if log { " (log)" } else { "" }), f.clone(), th.faint());
 
     let (live, done) = if resp.dragged_by(egui::PointerButton::Middle) { (None, None) } else { band(ui, &resp, "band") };
+    let swir_keys = swir5.and_then(|sw| legend_zone_keys(ui, &sw.items));
+    let f_key = f_test_band_filter(ui);
     let hover = resp.hover_pos();
     let mut inside: Vec<usize> = vec![];
     let mut best: Option<(f32, usize, Pos2)> = None;
     for pass in [false, true] {
         for (i, t, v) in vals.iter().filter(|(i, _, _)| pts[*i].selected == pass) {
             let s = at(*t, rad(*v));
-            marker(&pa, s, 2, size, pts[*i].color.map(|c| th.soft(c)).unwrap_or(th.accent), th.edge(), pts[*i].selected);
+            let fails = fails_f_or_sub_f(&pts[*i], None);
+            marker_ex(&pa, s, 2, size, pts[*i].color.map(|c| th.soft(c)).unwrap_or(th.accent), if fails { dashed_outline(th) } else { th.edge() }, 0.8, pts[*i].selected, fails);
+            if !swir_allows(swir5, swir_keys.as_deref(), pts[*i].idx) || !f_test_allows(&pts[*i], f_key) {
+                continue;
+            }
             if let Some(b) = done {
                 if b.contains(s) {
                     inside.push(pts[*i].idx);
@@ -1386,11 +1744,14 @@ pub fn polar(ui: &mut Ui, rect: Rect, pts: &[Pt], p_param: usize, log: bool, siz
     if vals.is_empty() {
         pa.text(o + Vec2::new(big / 2.0, 0.0), Align2::CENTER_CENTER, "No specimens to show", FontId::proportional(13.0), th.faint());
     }
+    if let Some(sw) = swir5 {
+        fit_info_icon(ui, &pa, rect, th, salt, sw.note.clone());
+    }
     if let Some((_, i, s)) = best {
         let p = &pts[i];
         out.hover = Some(format!("{}   T = {:.4}   {} = {:.4}", p.name, p.vals[5], pname, p.vals[p_param]));
         if ui.input(|i| i.modifiers.alt) {
-            label_box(&pa, rect, s, p.name.clone(), th);
+            label_box(&pa, rect, s, alt_label(p.name.clone(), p, None), th);
         }
         if resp.clicked() {
             pick(ui, &mut out, p.idx);
@@ -1453,8 +1814,8 @@ pub fn binned_plot(ui: &mut Ui, rect: Rect, pts: &[Pt], kind: XyKind, x: &AxisCf
     let ymap: std::collections::HashMap<usize, f64> = ys_.into_iter().collect();
     let data: Vec<(usize, f64, f64)> = xs_.iter().filter_map(|(i, xv)| ymap.get(i).map(|yv| (*i, *xv, *yv))).collect();
     let by_sample = group == GroupBy::Sample;
-    let xm = if by_sample { vec![] } else { mineral_marks(x, pts, xscale) };
-    let ym = mineral_marks(y, pts, yscale);
+    let xm = if by_sample { vec![] } else { axis_marks(x, pts, xscale) };
+    let ym = axis_marks(y, pts, yscale);
     let mut labels: Vec<String> = vec![];
     let (xlo, xhi, nb, mut groups): (f64, f64, usize, Vec<Vec<f64>>) = if by_sample {
         // one group per sample, in the order a person reads the names
@@ -1471,7 +1832,7 @@ pub fn binned_plot(ui: &mut Ui, rect: Rect, pts: &[Pt], kind: XyKind, x: &AxisCf
         labels = map.iter().map(|(n, _)| n.clone()).collect();
         (0.0, n as f64, n, map.into_iter().map(|(_, v)| v).collect())
     } else {
-        let (a, b) = axis_range(x, &data.iter().map(|v| v.1).chain(xm.iter().map(|m| m.2)).collect::<Vec<_>>(), xscale, 0.0);
+        let (a, b) = axis_range(x, &data.iter().map(|v| v.1).chain(xm.iter().map(|m| m.at)).collect::<Vec<_>>(), xscale, 0.0);
         let (lo, hi) = if (b - a).abs() < 1e-30 { (a - 0.5, b + 0.5) } else { (a, b) };
         let nb = bins.clamp(1, 60);
         let w = (hi - lo) / nb as f64;
@@ -1508,7 +1869,7 @@ pub fn binned_plot(ui: &mut Ui, rect: Rect, pts: &[Pt], kind: XyKind, x: &AxisCf
             ext.extend([g[0], g[g.len() - 1]]);
         }
     }
-    ext.extend(ym.iter().map(|m| m.2));
+    ext.extend(ym.iter().map(|m| m.at));
     let yr = if y.auto || ext.is_empty() { range_of(ext.iter().copied(), 0.08) } else { axis_range(y, &[], yscale, 0.0) };
     let plot0 = plot_rect(rect, y.log);
     let resp = ui.interact(plot0, ui.scope_id().with(salt), Sense::click_and_drag());
@@ -1517,8 +1878,6 @@ pub fn binned_plot(ui: &mut Ui, rect: Rect, pts: &[Pt], kind: XyKind, x: &AxisCf
     let xlabel = if by_sample { "Sample (specimen name)".to_string() } else { axis_label(x, xexp) };
     let f = draw_axes_ex(ui, rect, xr, yr, &xlabel, &axis_label(y, yexp), th, x.log && !by_sample, y.log, by_sample);
     let pa = ui.painter_at(f.plot);
-    mineral_lines(&pa, &f, th, &xm, true);
-    mineral_lines(&pa, &f, th, &ym, false);
     let mut out = PlotOut::default();
     let hover = resp.hover_pos();
     let base = f.to_screen(xr.0, 0.0_f64.clamp_safe(yr.0, yr.1)).y;
@@ -1581,6 +1940,8 @@ pub fn binned_plot(ui: &mut Ui, rect: Rect, pts: &[Pt], kind: XyKind, x: &AxisCf
             out.hover = Some(info);
         }
     }
+    ref_lines(&pa, &f, th, &xm, true);
+    ref_lines(&pa, &f, th, &ym, false);
     if view.is_zoomed() {
         ui.painter_at(rect).text(Pos2::new(rect.max.x - 8.0, rect.max.y - 4.0), Align2::RIGHT_BOTTOM, format!("zoom \u{d7}{:.1}   Esc resets", 1.0 / (view.x.1 - view.x.0).min(view.y.1 - view.y.0)), FontId::proportional(11.0), th.faint());
     }
@@ -1730,7 +2091,7 @@ mod plane_tests {
         let run = |events: Vec<egui::Event>, view: &mut ZoomView| {
             let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 400.0))), events, ..Default::default() };
             let mut out = ctx.run_ui(input, |ui| {
-                polar(ui, rect, &pts, 4, false, 6.0, &th, "polar-test", view);
+                polar(ui, rect, &pts, 4, false, 6.0, &th, "polar-test", view, None);
             });
             out.textures_delta.clear();
         };
@@ -1742,6 +2103,114 @@ mod plane_tests {
         assert!(view.x.1 - view.x.0 < 0.9);
         view.reset();
         assert!(!view.is_zoomed());
+    }
+
+    /// A rubber band over the whole net with the keys 1 / 2 / 3 held takes only the K1 markers of those classes.
+    #[test]
+    fn keys_1_2_3_limit_a_rubber_band_to_one_k1_class() {
+        let th = Theme { dark: false, k_colors: [Color32::RED, Color32::GREEN, Color32::BLUE], accent: Color32::LIGHT_BLUE };
+        let pt = |idx: usize, k1: (f64, f64)| Pt { idx, name: format!("A{idx}"), di: [k1, (90.0, 0.0), (0.0, 90.0)], vals: [f64::NAN; N_PARAMS], sds: [0.0; 3], selected: false, color: None };
+        let pts = vec![pt(0, (0.0, 5.0)), pt(1, (60.0, 5.0)), pt(2, (0.0, 60.0)), pt(3, (200.0, 20.0))];
+        let classes = vec![K1Class::Cluster, K1Class::InPlane, K1Class::OffPlane, K1Class::Unresolved];
+        let rect = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(400.0, 400.0));
+        let band_with = |keys: &[Key]| -> Option<Vec<usize>> {
+            let ctx = egui::Context::default();
+            let mut view = NetView::default();
+            let opts = StereoOpts { show: [true; 3], size: 5.0, data: true, caption: false, legend: false, connect: false, foliation: false, planes: vec![], k1_class: Some(classes.clone()), swir5: None };
+            let (a, b) = (Pos2::new(56.0, 14.0), Pos2::new(382.0, 352.0));
+            let key_ev = |k: Key, pressed: bool| egui::Event::Key { key: k, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+            let mut frames: Vec<Vec<egui::Event>> = vec![keys.iter().map(|&k| key_ev(k, true)).chain([egui::Event::PointerMoved(a)]).collect()];
+            frames.push(vec![egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+            for t in 1..=6 {
+                frames.push(vec![egui::Event::PointerMoved(a + (b - a) * (t as f32 / 6.0))]);
+            }
+            frames.push(vec![egui::Event::PointerButton { pos: b, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+            let mut band = None;
+            for (k, ev) in frames.into_iter().enumerate() {
+                let input = egui::RawInput { screen_rect: Some(rect), events: ev, time: Some(k as f64 * 0.05), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let o = stereonet(ui, rect, &pts, &opts, &th, "GEO", &mut view);
+                    if o.band.is_some() {
+                        band = o.band;
+                    }
+                });
+                out.textures_delta.clear();
+            }
+            band.map(|mut v| {
+                v.sort();
+                v
+            })
+        };
+        assert_eq!(band_with(&[]), Some(vec![0, 1, 2, 3]));
+        assert_eq!(band_with(&[Key::Num2]), Some(vec![1]));
+        assert_eq!(band_with(&[Key::Num1, Key::Num3]), Some(vec![0, 2]));
+        // the class of an unresolved K1 is never taken
+        assert_eq!(band_with(&[Key::Num1, Key::Num2, Key::Num3]), Some(vec![0, 1, 2]));
+        // off-foliation outline stays distinct from the yellow/orange selection highlight in both themes
+        for dark in [false, true] {
+            let (_, out, _) = k1_class_style(K1Class::OffPlane, Color32::RED, dark).unwrap();
+            assert!(out.b() > out.r(), "expected cool cyan outline, got {out:?}");
+        }
+    }
+
+    /// Key 4 held: a rubber band takes only the cubes that fail F12 (a recorded F12 below the critical value).
+    #[test]
+    fn key_4_limits_a_rubber_band_to_the_f12_failures() {
+        let th = Theme { dark: false, k_colors: [Color32::RED, Color32::GREEN, Color32::BLUE], accent: Color32::LIGHT_BLUE };
+        let pt = |idx: usize, f12: f64| {
+            let mut vals = [f64::NAN; N_PARAMS];
+            vals[FTEST_F12] = f12;
+            Pt { idx, name: format!("A{idx}"), di: [((idx * 70) as f64, 10.0), (90.0, 0.0), (0.0, 90.0)], vals, sds: [0.0; 3], selected: false, color: None }
+        };
+        // 1 and 3 fail; 0 passes; 2 has no F-test recorded
+        let pts = vec![pt(0, 12.0), pt(1, 1.5), pt(2, 0.0), pt(3, 3.0)];
+        let rect = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(400.0, 400.0));
+        let band_with = |keys: &[Key]| -> Option<Vec<usize>> {
+            let ctx = egui::Context::default();
+            let mut view = NetView::default();
+            let opts = StereoOpts { show: [true; 3], size: 5.0, data: true, caption: false, legend: false, connect: false, foliation: false, planes: vec![], k1_class: None, swir5: None };
+            let (a, b) = (Pos2::new(56.0, 14.0), Pos2::new(382.0, 352.0));
+            let key_ev = |k: Key, pressed: bool| egui::Event::Key { key: k, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+            let mut frames: Vec<Vec<egui::Event>> = vec![keys.iter().map(|&k| key_ev(k, true)).chain([egui::Event::PointerMoved(a)]).collect()];
+            frames.push(vec![egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+            for t in 1..=6 {
+                frames.push(vec![egui::Event::PointerMoved(a + (b - a) * (t as f32 / 6.0))]);
+            }
+            frames.push(vec![egui::Event::PointerButton { pos: b, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+            let mut band = None;
+            for (k, ev) in frames.into_iter().enumerate() {
+                let input = egui::RawInput { screen_rect: Some(rect), events: ev, time: Some(k as f64 * 0.05), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let o = stereonet(ui, rect, &pts, &opts, &th, "GEO", &mut view);
+                    if o.band.is_some() {
+                        band = o.band;
+                    }
+                });
+                out.textures_delta.clear();
+            }
+            band.map(|mut v| {
+                v.sort();
+                v
+            })
+        };
+        assert_eq!(band_with(&[]), Some(vec![0, 1, 2, 3]));
+        assert_eq!(band_with(&[Key::Num4]), Some(vec![1, 3]));
+    }
+
+    #[test]
+    fn the_net_note_counts_the_blank_shapes_by_cause_and_the_f12_failures() {
+        let pt = |km: f64, t: f64, f12: f64| {
+            let mut vals = [f64::NAN; N_PARAMS];
+            vals[0] = km;
+            vals[5] = t;
+            vals[FTEST_F12] = f12;
+            Pt { idx: 0, name: "A1".into(), di: [(0.0, 0.0); 3], vals, sds: [0.0; 3], selected: false, color: None }
+        };
+        let pts = vec![pt(1e-3, 0.2, 10.0), pt(1e-6, f64::NAN, 1.0), pt(-1e-6, f64::NAN, 2.0), pt(2e-6, f64::NAN, 9.0)];
+        let s = net_note(&pts);
+        assert!(s.contains("Not shown in the other plots (n=3)") && s.contains("(n=2): one principal") && s.contains("Km \u{2264} 0 (n=1)"), "{s}");
+        assert!(s.contains("F12 fails (n=2)"), "{s}");
+        assert!(net_note(&pts[..1]).starts_with("Every cube shown (n=1)"));
     }
 
     fn kp_pt(idx: usize, kp: f64) -> Pt {
@@ -1782,9 +2251,9 @@ mod plane_tests {
             let mut view = ZoomView::default();
             let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 400.0))), ..Default::default() };
             let mut out = ctx.run_ui(input, |ui| {
-                let spec = ScatterSpec { x: &km, y: &k, zero_line: false, diagonal: false, conf: false, connect: false, sort_x: false, fit: false, gmm: false, salt: "kp-s" };
+                let spec = ScatterSpec { x: &km, y: &k, zero_line: false, diagonal: false, conf: false, connect: false, sort_x: false, fit: false, gmm: false, gmm_k: 2, swir5: None, salt: "kp-s" };
                 scatter(ui, rect, &pts, &spec, 6.0, &th, &mut view);
-                let spec = ScatterSpec { x: &k, y: &km, zero_line: false, diagonal: false, conf: false, connect: false, sort_x: false, fit: false, gmm: false, salt: "kp-s2" };
+                let spec = ScatterSpec { x: &k, y: &km, zero_line: false, diagonal: false, conf: false, connect: false, sort_x: false, fit: false, gmm: false, gmm_k: 2, swir5: None, salt: "kp-s2" };
                 scatter(ui, rect, &pts, &spec, 6.0, &th, &mut view);
                 histogram(ui, rect, &pts, 10, &k, &th, "kp-h");
                 binned_plot(ui, rect, &pts, XyKind::Bar, &km, &k, 5, GroupBy::Classes, &th, &mut view, "kp-b");
@@ -1819,7 +2288,7 @@ mod plane_tests {
             for _ in 0..2 {
                 let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 450.0))), ..Default::default() };
                 let mut out = ctx.run_ui(input, |ui| {
-                    let spec = ScatterSpec { x: &x, y: yc, zero_line: false, diagonal: false, conf: false, connect: false, sort_x: false, fit, gmm: fit, salt: "fit-s" };
+                    let spec = ScatterSpec { x: &x, y: yc, zero_line: false, diagonal: false, conf: false, connect: false, sort_x: false, fit, gmm: fit, gmm_k: 2, swir5: None, salt: "fit-s" };
                     scatter(ui, rect, &pts, &spec, 6.0, &th, &mut view);
                 });
                 out.textures_delta.clear();
@@ -1829,5 +2298,454 @@ mod plane_tests {
         let (xv, yv): (Vec<f64>, Vec<f64>) = pts.iter().map(|p| (p.vals[0], p.vals[18])).unzip();
         let f = ams_core::curvefit::bent_power_law(&xv, &yv).unwrap();
         assert!(f.bent() && (f.s1 - 2.5).abs() < 0.2 && f.s2.abs() < 0.2, "{f:?}");
+    }
+
+    #[test]
+    fn swir5_legend_and_info_draw_on_scatter_polar_and_stereonet() {
+        let ctx = egui::Context::default();
+        let th = Theme { dark: true, k_colors: [Color32::RED, Color32::GREEN, Color32::BLUE], accent: Color32::LIGHT_BLUE };
+        let pts = vec![kp_pt(0, 1.2e-5), kp_pt(1, 3.5e-5)];
+        let sw = SwirLegend {
+            items: ams_core::alteration::SwirZone::ALL.into_iter().map(|z| (z, 1)).collect(),
+            zones: vec![],
+            note: "SWIR 5-zone criteria".into(),
+        };
+        let rect = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(500.0, 360.0));
+        let (x, y) = (AxisCfg::new(0), AxisCfg::new(4));
+        let mut view = ZoomView::default();
+        let mut net_view = NetView::default();
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 450.0))), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            swir_legend_bar(ui, Rect::from_min_size(Pos2::new(10.0, 380.0), Vec2::new(500.0, 26.0)), &sw.items, &th);
+            let spec = ScatterSpec { x: &x, y: &y, zero_line: false, diagonal: false, conf: false, connect: false, sort_x: false, fit: false, gmm: false, gmm_k: 2, swir5: Some(&sw), salt: "sw-s" };
+            scatter(ui, rect, &pts, &spec, 6.0, &th, &mut view);
+            polar(ui, rect, &pts, 4, false, 6.0, &th, "sw-p", &mut view, Some(&sw));
+            let opts = StereoOpts { show: [true; 3], size: 5.0, data: true, caption: false, legend: true, connect: false, foliation: false, planes: vec![], k1_class: None, swir5: Some(sw.clone()) };
+            stereonet(ui, rect, &pts, &opts, &th, "GEO", &mut net_view);
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn swir5_number_keys_limit_selection_by_legend_order_across_panes() {
+        use ams_core::alteration::SwirZone;
+        let th = Theme { dark: false, k_colors: [Color32::RED, Color32::GREEN, Color32::BLUE], accent: Color32::LIGHT_BLUE };
+        let zones = vec![
+            Some(SwirZone::Unaltered),
+            Some(SwirZone::LeastAltered),
+            Some(SwirZone::WeakPhyllic),
+            Some(SwirZone::IlliteRich),
+            Some(SwirZone::MuscoviteRich),
+            Some(SwirZone::PyriteQuartzCore),
+            None,
+        ];
+        let pts: Vec<Pt> = (0..7)
+            .map(|idx| {
+                let mut vals = [f64::NAN; N_PARAMS];
+                vals[0] = 1e-4 * (idx + 1) as f64;
+                vals[4] = 1.05 + 0.05 * idx as f64;
+                vals[5] = -0.5 + 0.2 * idx as f64;
+                vals[FTEST_F12] = 10.0; // passes F12 so Key::Num4 tests SWIR zone 4, not F12
+                Pt { idx, name: format!("A{idx}"), di: [((idx * 45) as f64, 15.0), (90.0, 0.0), (0.0, 90.0)], vals, sds: [0.0; 3], selected: false, color: None }
+            })
+            .collect();
+        let rect = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(400.0, 400.0));
+        let (x, y) = (AxisCfg::new(0), AxisCfg::new(4));
+
+        // 1. Default order: 1 = Unaltered (idx 0), 3 = WeakPhyllic (idx 2), 4 = IlliteRich (idx 3), 5 = MuscoviteRich (idx 4), 6 = PyriteQuartzCore (idx 5)
+        let sw_default = SwirLegend {
+            items: SwirZone::ALL.into_iter().map(|z| (z, 1)).collect(),
+            zones: zones.clone(),
+            note: String::new(),
+        };
+        // 2. Reversed order: 1 = PyriteQuartzCore (idx 5), 6 = Unaltered (idx 0)
+        let mut rev_items = sw_default.items.clone();
+        rev_items.reverse();
+        let sw_rev = SwirLegend { items: rev_items, zones: zones.clone(), note: String::new() };
+
+        let band_with = |kind: u8, sw: &SwirLegend, keys: &[Key]| -> Option<Vec<usize>> {
+            let ctx = egui::Context::default();
+            let mut sview = NetView::default();
+            let mut zview = ZoomView::default();
+            let opts = StereoOpts { show: [true; 3], size: 5.0, data: true, caption: false, legend: false, connect: false, foliation: false, planes: vec![], k1_class: None, swir5: Some(sw.clone()) };
+            let (a, b) = (Pos2::new(56.0, 14.0), Pos2::new(382.0, 352.0));
+            let key_ev = |k: Key, pressed: bool| egui::Event::Key { key: k, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+            let mut frames: Vec<Vec<egui::Event>> = vec![keys.iter().map(|&k| key_ev(k, true)).chain([egui::Event::PointerMoved(a)]).collect()];
+            frames.push(vec![egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+            for t in 1..=6 {
+                frames.push(vec![egui::Event::PointerMoved(a + (b - a) * (t as f32 / 6.0))]);
+            }
+            frames.push(vec![egui::Event::PointerButton { pos: b, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+            let mut band = None;
+            for (k, ev) in frames.into_iter().enumerate() {
+                let input = egui::RawInput { screen_rect: Some(rect), events: ev, time: Some(k as f64 * 0.05), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let o = match kind {
+                        0 => stereonet(ui, rect, &pts, &opts, &th, "GEO", &mut sview),
+                        1 => {
+                            let spec = ScatterSpec { x: &x, y: &y, zero_line: false, diagonal: false, conf: false, connect: false, sort_x: false, fit: false, gmm: false, gmm_k: 2, swir5: Some(sw), salt: "swk-s" };
+                            scatter(ui, rect, &pts, &spec, 6.0, &th, &mut zview)
+                        }
+                        _ => polar(ui, rect, &pts, 4, false, 6.0, &th, "swk-p", &mut zview, Some(sw)),
+                    };
+                    if o.band.is_some() {
+                        band = o.band;
+                    }
+                });
+                out.textures_delta.clear();
+            }
+            band.map(|mut v| {
+                v.sort();
+                v
+            })
+        };
+
+        for kind in [0u8, 1, 2] {
+            assert_eq!(band_with(kind, &sw_default, &[]), Some(vec![0, 1, 2, 3, 4, 5, 6]), "kind={kind}");
+            assert_eq!(band_with(kind, &sw_default, &[Key::Num1]), Some(vec![0]), "kind={kind}");
+            assert_eq!(band_with(kind, &sw_default, &[Key::Num3]), Some(vec![2]), "kind={kind} key 3");
+            assert_eq!(band_with(kind, &sw_default, &[Key::Num6]), Some(vec![5]), "kind={kind} key 6");
+            assert_eq!(band_with(kind, &sw_default, &[Key::Num2, Key::Num4]), Some(vec![1, 3]), "kind={kind} union");
+            assert_eq!(band_with(kind, &sw_rev, &[Key::Num1]), Some(vec![5]), "reversed key 1 kind={kind}");
+            assert_eq!(band_with(kind, &sw_rev, &[Key::Num6]), Some(vec![0]), "reversed key 6 kind={kind}");
+        }
+    }
+
+    #[test]
+    fn f_and_sub_f_failures_give_dashed_outlines_and_extra_alt_tooltip_line() {
+        let mk = |f: f64, f12: f64, f23: f64| {
+            let mut vals = [f64::NAN; N_PARAMS];
+            vals[0] = 1e-3;
+            vals[4] = 1.25;
+            vals[5] = 0.2;
+            vals[FTEST_F] = f;
+            vals[FTEST_F12] = f12;
+            vals[FTEST_F23] = f23;
+            Pt { idx: 0, name: "A1".into(), di: [(0.0, 90.0), (0.0, 0.0), (90.0, 0.0)], vals, sds: [0.0; 3], selected: false, color: None }
+        };
+
+        // 0 = unrecorded F-tests: never treated as a failure
+        let unrecorded = mk(0.0, 0.0, 0.0);
+        assert!(!fails_f_or_sub_f(&unrecorded, None));
+        assert_eq!(ftest_failure_reason(&unrecorded, None), None);
+        assert_eq!(alt_label("A1  K1".into(), &unrecorded, Some(0)), "A1  K1");
+
+        // All passing
+        let ok = mk(12.0, 6.0, 7.0);
+        assert!(!fails_f_or_sub_f(&ok, None));
+        assert!(!fails_f_or_sub_f(&ok, Some(0)));
+        assert!(!fails_f_or_sub_f(&ok, Some(1)));
+        assert!(!fails_f_or_sub_f(&ok, Some(2)));
+
+        // Oblate: F12 fails, F and F23 pass -> K1 and K2 fail, K3 passes; specimen-level (None) fails
+        let f12_fail = mk(12.0, 1.5, 7.0);
+        assert!(fails_f_or_sub_f(&f12_fail, Some(0)));
+        assert!(fails_f_or_sub_f(&f12_fail, Some(1)));
+        assert!(!fails_f_or_sub_f(&f12_fail, Some(2)));
+        assert!(fails_f_or_sub_f(&f12_fail, None));
+        let lbl = alt_label("A1  K1".into(), &f12_fail, Some(0));
+        let lines: Vec<&str> = lbl.lines().collect();
+        assert_eq!(lines.len(), 2, "{lbl:?}");
+        assert_eq!(lines[0], "A1  K1");
+        assert!(lines[1].contains("F12") && lines[1].contains("3.8853"), "{lines:?}");
+
+        // Prolate: F23 fails -> K2 and K3 fail, K1 passes
+        let f23_fail = mk(12.0, 6.0, 2.2);
+        assert!(!fails_f_or_sub_f(&f23_fail, Some(0)));
+        assert!(fails_f_or_sub_f(&f23_fail, Some(1)));
+        assert!(fails_f_or_sub_f(&f23_fail, Some(2)));
+
+        // Overall F fails -> all axes and specimen fail, showing both F and any failing sub-F
+        let f_fail = mk(2.1, 1.5, 8.0);
+        assert!(fails_f_or_sub_f(&f_fail, Some(0)));
+        assert!(fails_f_or_sub_f(&f_fail, Some(1)));
+        assert!(fails_f_or_sub_f(&f_fail, Some(2)));
+        let r = ftest_failure_reason(&f_fail, None).unwrap();
+        assert!(r.contains("F: 2.10 < 3.4817") && r.contains("F12: 1.50 < 3.8853") && !r.contains("F23"), "{r}");
+
+        // Render stereonet, scatter, and polar with Alt + hover on a failing marker, verifying dashed segments + 2-line tooltip
+        let th = Theme { dark: true, k_colors: [Color32::RED, Color32::GREEN, Color32::BLUE], accent: Color32::LIGHT_BLUE };
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 400.0));
+        let pts = vec![f_fail];
+        let mut sview = NetView::default();
+        let (c, _) = net_geometry(rect, &sview); // K1 at (0, 90) projects to net centre c
+        let opts = StereoOpts { show: [true; 3], size: 5.0, data: true, caption: false, legend: false, connect: false, foliation: false, planes: vec![], k1_class: None, swir5: None };
+        let ctx = egui::Context::default();
+        let alt_ev = egui::Event::ModifiersChanged(Modifiers::ALT);
+        let ev = vec![alt_ev.clone(), egui::Event::PointerMoved(c)];
+        // two frames so egui registers pointer hover cleanly
+        let mut out1 = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events: ev.clone(), ..Default::default() }, |ui| {
+            stereonet(ui, rect, &pts, &opts, &th, "GEO", &mut sview);
+        });
+        out1.textures_delta.clear();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events: ev, ..Default::default() }, |ui| {
+            stereonet(ui, rect, &pts, &opts, &th, "GEO", &mut sview);
+        });
+        fn collect_shapes<'a>(s: &'a egui::epaint::Shape, out: &mut Vec<&'a egui::epaint::Shape>) {
+            out.push(s);
+            if let egui::epaint::Shape::Vec(v) = s {
+                for x in v {
+                    collect_shapes(x, out);
+                }
+            }
+        }
+        let mut flat = vec![];
+        for cs in &out.shapes {
+            collect_shapes(&cs.shape, &mut flat);
+        }
+        out.textures_delta.clear();
+        let texts: Vec<String> = flat
+            .iter()
+            .filter_map(|s| match s {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        let has_text = texts.iter().any(|s| s.starts_with("A1  K1\n") && s.contains("F: 2.10 < 3.4817"));
+        assert!(has_text, "expected two-line Alt+hover tooltip on stereonet, got texts={texts:?}");
+        let dashed_segments = flat.iter().filter(|s| matches!(s, egui::epaint::Shape::LineSegment { .. })).count();
+        assert!(dashed_segments >= 8, "expected dashed outline segments for failing markers, got {dashed_segments}");
+
+        // Scatter & polar: verify dashed circles and two-line Alt+hover tooltip
+        let (x, y) = (AxisCfg::new(0), AxisCfg::new(4));
+        let mut zview = ZoomView::default();
+        let spec = ScatterSpec { x: &x, y: &y, zero_line: false, diagonal: false, conf: false, connect: false, sort_x: false, fit: false, gmm: false, gmm_k: 2, swir5: None, salt: "ft-s" };
+        let mut s_out1 = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events: vec![alt_ev.clone()], ..Default::default() }, |ui| {
+            scatter(ui, rect, &pts, &spec, 6.0, &th, &mut zview);
+        });
+        let mut s_flat = vec![];
+        for cs in &s_out1.shapes {
+            collect_shapes(&cs.shape, &mut s_flat);
+        }
+        s_out1.textures_delta.clear();
+        let scatter_center = s_flat.iter().find_map(|s| match s {
+            egui::epaint::Shape::Circle(c) if c.fill != th.canvas() && c.radius > 3.0 => Some(c.center),
+            _ => None,
+        }).expect("scatter marker circle");
+        let mut s_out2 = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(rect), events: vec![alt_ev.clone(), egui::Event::PointerMoved(scatter_center)], ..Default::default() },
+            |ui| {
+                scatter(ui, rect, &pts, &spec, 6.0, &th, &mut zview);
+            },
+        );
+        let mut s_flat2 = vec![];
+        for cs in &s_out2.shapes {
+            collect_shapes(&cs.shape, &mut s_flat2);
+        }
+        s_out2.textures_delta.clear();
+        let s_texts: Vec<String> = s_flat2.iter().filter_map(|s| match s { egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()), _ => None }).collect();
+        assert!(s_texts.iter().any(|t| t.starts_with("A1\n") && t.contains("F: 2.10 < 3.4817")), "scatter texts={s_texts:?}");
+
+        let mut pview = ZoomView::default();
+        let mut p_out1 = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events: vec![alt_ev.clone()], ..Default::default() }, |ui| {
+            polar(ui, rect, &pts, 4, false, 6.0, &th, "ft-p", &mut pview, None);
+        });
+        let mut p_flat = vec![];
+        for cs in &p_out1.shapes {
+            collect_shapes(&cs.shape, &mut p_flat);
+        }
+        p_out1.textures_delta.clear();
+        let polar_center = p_flat.iter().find_map(|s| match s {
+            egui::epaint::Shape::Circle(c) if c.fill != th.canvas() && c.radius > 3.0 => Some(c.center),
+            _ => None,
+        }).expect("polar marker circle");
+        let mut p_out2 = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(rect), events: vec![alt_ev, egui::Event::PointerMoved(polar_center)], ..Default::default() },
+            |ui| {
+                polar(ui, rect, &pts, 4, false, 6.0, &th, "ft-p", &mut pview, None);
+            },
+        );
+        let mut p_flat2 = vec![];
+        for cs in &p_out2.shapes {
+            collect_shapes(&cs.shape, &mut p_flat2);
+        }
+        p_out2.textures_delta.clear();
+        let p_texts: Vec<String> = p_flat2.iter().filter_map(|s| match s { egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()), _ => None }).collect();
+        assert!(p_texts.iter().any(|t| t.starts_with("A1\n") && t.contains("F: 2.10 < 3.4817")), "polar texts={p_texts:?}");
+    }
+
+    /// Holding F selects F-test passing cubes across stereonet, scatter, and polar; holding F + Shift selects F-test failing cubes
+    /// (without Shift accidentally restricting the stereonet to K3-only).
+    #[test]
+    fn f_key_and_f_shift_filter_rubber_band_across_all_plots() {
+        let th = Theme { dark: false, k_colors: [Color32::RED, Color32::GREEN, Color32::BLUE], accent: Color32::LIGHT_BLUE };
+        let mk = |idx: usize, f: f64, k1_dec: f64| {
+            let mut vals = [f64::NAN; N_PARAMS];
+            vals[0] = 1e-4 * (idx + 1) as f64;
+            vals[4] = 1.1 + 0.05 * idx as f64;
+            vals[5] = -0.3 + 0.2 * idx as f64;
+            vals[FTEST_F] = f;
+            // K1 near horizontal (inside band), K3 vertical at center vs rim, to ensure F+Shift doesn't act as K3-only
+            Pt { idx, name: format!("A{idx}"), di: [(k1_dec, 10.0), (k1_dec + 90.0, 0.0), (0.0, 85.0)], vals, sds: [0.0; 3], selected: false, color: None }
+        };
+        // 0: pass, 1: fail, 2: pass, 3: fail, 4: unrecorded (F=0)
+        let pts = vec![mk(0, 12.0, 0.0), mk(1, 2.0, 45.0), mk(2, 5.0, 90.0), mk(3, 1.2, 135.0), mk(4, 0.0, 180.0)];
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 400.0));
+        let (x, y) = (AxisCfg::new(0), AxisCfg::new(4));
+
+        let band_with = |kind: u8, hold_f: bool, shift: bool, a: Pos2, b: Pos2| -> Option<Vec<usize>> {
+            let ctx = egui::Context::default();
+            let mut sview = NetView::default();
+            let mut zview = ZoomView::default();
+            let opts = StereoOpts { show: [true; 3], size: 5.0, data: true, caption: false, legend: false, connect: false, foliation: false, planes: vec![], k1_class: None, swir5: None };
+            let mods = if shift { Modifiers::SHIFT } else { Modifiers::NONE };
+            let f_ev = |pressed: bool| egui::Event::Key { key: Key::F, physical_key: None, pressed, repeat: false, modifiers: mods };
+            let mut first = vec![egui::Event::ModifiersChanged(mods), egui::Event::PointerMoved(a)];
+            if hold_f {
+                first.push(f_ev(true));
+            }
+            let mut frames: Vec<Vec<egui::Event>> = vec![first];
+            frames.push(vec![egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers: mods }]);
+            for t in 1..=6 {
+                frames.push(vec![egui::Event::PointerMoved(a + (b - a) * (t as f32 / 6.0))]);
+            }
+            frames.push(vec![egui::Event::PointerButton { pos: b, button: egui::PointerButton::Primary, pressed: false, modifiers: mods }]);
+            let mut band = None;
+            for (k, ev) in frames.into_iter().enumerate() {
+                let input = egui::RawInput { screen_rect: Some(rect), events: ev, time: Some(k as f64 * 0.05), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let o = match kind {
+                        0 => stereonet(ui, rect, &pts, &opts, &th, "GEO", &mut sview),
+                        1 => {
+                            let spec = ScatterSpec { x: &x, y: &y, zero_line: false, diagonal: false, conf: false, connect: false, sort_x: false, fit: false, gmm: false, gmm_k: 2, swir5: None, salt: "fk-s" };
+                            scatter(ui, rect, &pts, &spec, 6.0, &th, &mut zview)
+                        }
+                        _ => polar(ui, rect, &pts, 4, false, 6.0, &th, "fk-p", &mut zview, None),
+                    };
+                    if o.band.is_some() {
+                        band = o.band;
+                    }
+                });
+                out.textures_delta.clear();
+            }
+            band.map(|mut v| {
+                v.sort();
+                v
+            })
+        };
+
+        let (a_all, b_all) = (Pos2::new(56.0, 14.0), Pos2::new(382.0, 352.0));
+        for kind in [0u8, 1, 2] {
+            assert_eq!(band_with(kind, false, false, a_all, b_all), Some(vec![0, 1, 2, 3, 4]), "all kind={kind}");
+            assert_eq!(band_with(kind, true, false, a_all, b_all), Some(vec![0, 2]), "F pass kind={kind}");
+            assert_eq!(band_with(kind, true, true, a_all, b_all), Some(vec![1, 3]), "F+Shift fail kind={kind}");
+        }
+        // On the stereonet, dragging only over K1 in the NE quadrant (excluding K3 near center) with F+Shift must still select failing cube 1
+        assert_eq!(band_with(0, true, true, Pos2::new(205.0, 10.0), Pos2::new(390.0, 185.0)), Some(vec![1]));
+    }
+
+    #[test]
+    fn phase_angle_axis_draws_hrouda_2022_threshold_line_across_all_2d_plots() {
+        use ams_core::params::PHASE_ANGLE;
+        fn collect_shapes<'a>(s: &'a egui::epaint::Shape, out: &mut Vec<&'a egui::epaint::Shape>) {
+            out.push(s);
+            if let egui::epaint::Shape::Vec(v) = s {
+                for x in v {
+                    collect_shapes(x, out);
+                }
+            }
+        }
+        let mk = |idx: usize, pa: f64| {
+            let mut vals = [f64::NAN; N_PARAMS];
+            vals[0] = 1e-4 * (idx + 1) as f64;
+            vals[PHASE_ANGLE] = pa;
+            Pt { idx, name: format!("A{idx}"), di: [(0.0, 0.0); 3], vals, sds: [0.0; 3], selected: false, color: None }
+        };
+        let rect = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(420.0, 320.0));
+        let p_rect = plot_rect(rect, false);
+        let pa_ax = AxisCfg::new(PHASE_ANGLE);
+        let km_ax = AxisCfg::new(0);
+
+        let render = |draw: &mut dyn FnMut(&mut Ui)| -> (Vec<(Pos2, Rect, String)>, Vec<(Pos2, Pos2, Color32)>) {
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 400.0))), ..Default::default() }, draw);
+            let mut flat = vec![];
+            for cs in &out.shapes {
+                collect_shapes(&cs.shape, &mut flat);
+            }
+            out.textures_delta.clear();
+            let texts = flat
+                .iter()
+                .filter_map(|s| match s {
+                    egui::epaint::Shape::Text(t) => Some((t.pos, Rect::from_min_size(t.pos, t.galley.size()), t.galley.text().to_string())),
+                    _ => None,
+                })
+                .collect();
+            let segs = flat
+                .iter()
+                .filter_map(|s| match s {
+                    egui::epaint::Shape::LineSegment { points, stroke } => Some((points[0], points[1], stroke.color)),
+                    _ => None,
+                })
+                .collect();
+            (texts, segs)
+        };
+
+        let check_threshold = |name: &str, texts: &[(Pos2, Rect, String)], segs: &[(Pos2, Pos2, Color32)], th: &Theme, vertical: bool| {
+            let (_, box_r, _) = texts
+                .iter()
+                .find(|(_, _, t)| t == "1° (Hrouda 2022)")
+                .unwrap_or_else(|| panic!("{name}: missing 1° (Hrouda 2022) label in {:?}", texts.iter().map(|x| &x.2).collect::<Vec<_>>()));
+            assert!(
+                box_r.min.x >= p_rect.min.x && box_r.max.x <= p_rect.max.x && box_r.min.y >= p_rect.min.y && box_r.max.y <= p_rect.max.y,
+                "{name}: label {box_r:?} outside plot {p_rect:?}"
+            );
+            let n_dashed = segs
+                .iter()
+                .filter(|(a, b, c)| {
+                    *c == th.line()
+                        && p_rect.expand(1.0).contains(*a)
+                        && p_rect.expand(1.0).contains(*b)
+                        && if vertical { (a.x - b.x).abs() < 0.1 && (a.y - b.y).abs() > 1.0 } else { (a.y - b.y).abs() < 0.1 && (a.x - b.x).abs() > 1.0 }
+                })
+                .count();
+            assert!(n_dashed >= 5, "{name}: expected dashed threshold segments, got {n_dashed}");
+        };
+
+        // Test strictly below 1, straddling 1, and strictly above 1 across both themes
+        for (tag, vals) in [("below", [0.2, 0.5, 0.7]), ("across", [0.3, 1.4, 4.8]), ("above", [1.8, 3.1, 5.5])] {
+            let pts = vec![mk(0, vals[0]), mk(1, vals[1]), mk(2, vals[2])];
+            for dark in [false, true] {
+                let th = Theme { dark, k_colors: [Color32::RED, Color32::GREEN, Color32::BLUE], accent: Color32::LIGHT_BLUE };
+
+                let (t, s) = render(&mut |ui| {
+                    histogram(ui, rect, &pts, 8, &pa_ax, &th, "pa-h");
+                });
+                check_threshold(&format!("histogram {tag} dark={dark}"), &t, &s, &th, true);
+
+                let mut v1 = ZoomView::default();
+                let (t, s) = render(&mut |ui| {
+                    let spec = ScatterSpec { x: &km_ax, y: &pa_ax, zero_line: false, diagonal: false, conf: false, connect: false, sort_x: false, fit: false, gmm: false, gmm_k: 2, swir5: None, salt: "pa-sy" };
+                    scatter(ui, rect, &pts, &spec, 6.0, &th, &mut v1);
+                });
+                check_threshold(&format!("scatter Y {tag} dark={dark}"), &t, &s, &th, false);
+
+                let mut v2 = ZoomView::default();
+                let (t, s) = render(&mut |ui| {
+                    let spec = ScatterSpec { x: &pa_ax, y: &km_ax, zero_line: false, diagonal: false, conf: false, connect: true, sort_x: true, fit: false, gmm: false, gmm_k: 2, swir5: None, salt: "pa-lx" };
+                    scatter(ui, rect, &pts, &spec, 6.0, &th, &mut v2);
+                });
+                check_threshold(&format!("line X {tag} dark={dark}"), &t, &s, &th, true);
+
+                let mut v3 = ZoomView::default();
+                let (t, s) = render(&mut |ui| {
+                    binned_plot(ui, rect, &pts, XyKind::Bar, &km_ax, &pa_ax, 3, GroupBy::Sample, &th, &mut v3, "pa-by");
+                });
+                check_threshold(&format!("bar Y {tag} dark={dark}"), &t, &s, &th, false);
+
+                let mut v4 = ZoomView::default();
+                let (t, s) = render(&mut |ui| {
+                    binned_plot(ui, rect, &pts, XyKind::Box, &pa_ax, &km_ax, 3, GroupBy::Classes, &th, &mut v4, "pa-bx");
+                });
+                check_threshold(&format!("box X {tag} dark={dark}"), &t, &s, &th, true);
+
+                // When grouped by sample, X is specimen names rather than Phase_Angle*, so no threshold line is drawn for X
+                let mut v5 = ZoomView::default();
+                let (t, _) = render(&mut |ui| {
+                    binned_plot(ui, rect, &pts, XyKind::Bar, &pa_ax, &km_ax, 3, GroupBy::Sample, &th, &mut v5, "pa-bsx");
+                });
+                assert!(!t.iter().any(|(_, _, txt)| txt == "1° (Hrouda 2022)"), "bar Sample X {tag} dark={dark}");
+            }
+        }
     }
 }

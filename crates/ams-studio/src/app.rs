@@ -166,7 +166,7 @@ enum Focus {
 const LIGHT_K: [Color32; 3] = [Color32::from_rgb(220, 30, 30), Color32::from_rgb(30, 170, 60), Color32::from_rgb(30, 60, 220)];
 const DARK_K: [Color32; 3] = [Color32::from_rgb(222, 112, 118), Color32::from_rgb(104, 196, 140), Color32::from_rgb(120, 160, 238)];
 
-fn class_color(class: u8, dark: bool) -> Option<Color32> {
+pub(crate) fn class_color(class: u8, dark: bool) -> Option<Color32> {
     let c = match class {
         1 => (255, 188, 188),
         2 => (190, 250, 190),
@@ -179,8 +179,8 @@ fn class_color(class: u8, dark: bool) -> Option<Color32> {
 }
 
 /// Parameters grouped by type, one column per group, in the order of the original's list.
-const PARAM_GROUPS: [(&str, &[usize]); 7] = [
-    ("Magnitude", &[0, 24, 34]),
+pub(crate) const PARAM_GROUPS: [(&str, &[usize]); 7] = [
+    ("Magnitude", &[0, 24, 34, 37]),
     ("Shape", &[1, 2, 3, 4, 5, 6, 7, 8, 25, 26, 27]),
     ("K1 (max)", &[9, 12, 13, 28, 31, 35]),
     ("K2 (int)", &[10, 14, 15, 29]),
@@ -190,7 +190,7 @@ const PARAM_GROUPS: [(&str, &[usize]); 7] = [
 ];
 
 /// What a plottable parameter is (shown by the (i) next to every parameter drop-down and when hovering its entry).
-fn param_info(i: usize) -> &'static str {
+pub(crate) fn param_info(i: usize) -> &'static str {
     match i {
         0 => "Kmean: mean (bulk) susceptibility, (K1 + K2 + K3) / 3, in SI. The size of the magnetic signal, not its anisotropy.",
         1 => "L: magnetic lineation, K1 / K2 (Balsley & Buddington). 1 = no lineation; larger = more linear fabric.",
@@ -228,6 +228,7 @@ fn param_info(i: usize) -> &'static str {
         33 => "Fol_DipDir*: dip direction of the magnetic foliation in deg. Lab sheet quantity.",
         35 => "K1_dev*: how far this cube's K1 direction lies from the K1 of the background, as the axial angle in degrees (0 = parallel, 90 = perpendicular; a K1 at 90/0 and one at 270/0 are the same axis). The reference is the axial mean of the K1 of the cubes of this specimen that lie outside its alteration intervals (kept with the specimen; import them with --intervals-from) and whose K1 passes the F and F12 tests; with fewer than 3 such cubes, or without intervals, all cubes with a resolved K1 make the reference. The colour scale is fixed to 0-90 degrees unless a range is set. It is the fill of the K1 deviation row of the AMS dashboard, in the coordinate system and phase shown.",
         36 => "K3_dev*: the same as K1_dev* for the K3 direction (the pole of the foliation): the axial angle in degrees to the mean K3 of the background cubes, whose K3 passes the F and F23 tests. The fill of the K3 deviation row of the AMS dashboard.",
+        37 => "Phase_Angle*: out-of-phase (loss) angle in degrees, atan(Km_out / Km_in), computed per cube from the in-phase and out-of-phase mean susceptibilities in the .ams file. Near 0 deg for pure paramagnetic/diamagnetic minerals or coarse MD magnetite; positive values (~0.1-10+ deg) indicate an out-of-phase carrier (SP/SSD magnetite, titanomagnetite, pyrrhotite, hematite, or conductive sulfides).",
         34 => "K_prime* (K'): deviatoric susceptibility (Jelinek 1984), sqrt(((K1 - Km)^2 + (K2 - Km)^2 + (K3 - Km)^2) / 3) in SI, on the volume-corrected values. How far the susceptibility ellipsoid departs from a sphere of diameter Km: it leaves out the isotropic part, so it can be compared with the K' of a pure mineral. When it is on a plot axis, dotted lines mark the minerals that lie within the data and the two just below it (feldspar, olivine, muscovite, hornblende, chlorite, biotite, pyroxene; single-crystal values, not scaled by how much of the mineral the rock holds).",
         _ => "",
     }
@@ -350,6 +351,13 @@ fn range_fields(ui: &mut Ui, auto: &mut bool, min: &mut f64, max: &mut f64, log:
             ui.add(egui::DragValue::new(max).speed(speed).max_decimals(8));
         });
     });
+}
+
+fn swir5_checkbox(ui: &mut Ui, on: &mut bool) -> bool {
+    ui.checkbox(on, "SWIR alteration zones")
+        .on_hover_text("Colours the cubes by their non-magnetic SWIR alteration zone (Unaltered rock, Least altered, Weak phyllic, Illite-rich, Muscovite-rich, Pyrite + quartz core) from the spectral feature table and stored alteration intervals. Hold 1..6 (legend order) while dragging a rectangle or clicking to select only those zones. Hover the circled (i) on the plot for the exact criteria, cutoffs and counts.")
+        .changed()
+        && *on
 }
 
 fn axis_ui(ui: &mut Ui, title: &str, id: &str, cfg: &mut AxisCfg, dark: bool) {
@@ -517,7 +525,7 @@ pub(super) fn check_i(ui: &mut Ui, value: &mut bool, label: &str, tip: &str) -> 
     .inner
 }
 
-fn info_icon(ui: &mut Ui, text: &str) {
+pub(super) fn info_icon(ui: &mut Ui, text: &str) {
     // small and raised like a superscript; the whole cell around it answers to the pointer
     let row = ui.spacing().interact_size.y;
     let s = (row * 0.44).max(9.0);
@@ -544,6 +552,11 @@ pub struct App {
     dev: Vec<[f64; 2]>,
     alt: Option<(PathBuf, Option<ams_core::alteration::AltIntervals>)>,
     dev_kind: [ams_core::alteration::RefKind; 2],
+    /// K1 classes against the host fabric of the open specimen (None: too few reference cubes).
+    k1cls: Option<ams_core::alteration::K1Classes>,
+    /// Non-magnetic SWIR 5-zone classification of the open specimen, and the (path, Hyper pointer) it was computed for.
+    swir5_cls: Option<ams_core::alteration::SwirClassification>,
+    swir5_for: Option<(PathBuf, usize)>,
     dirty: bool,
     out_phase: bool,
     coord: CoordSys,
@@ -635,6 +648,10 @@ pub struct App {
     st_dash_msg: String,
     st_connect: bool,
     st_mf: bool,
+    /// Colour K1 by its place against the host fabric (cluster / turned within the foliation / off the foliation).
+    st_k1c: bool,
+    /// Colour stereonet markers by the non-magnetic SWIR 5-zone alteration classification.
+    st_swir5: bool,
     st_overlay: analysis_ui::StereoOverlay,
     browser_w: f32,
     spec_w: f32,
@@ -905,6 +922,9 @@ impl App {
             dev: vec![],
             alt: None,
             dev_kind: [ams_core::alteration::RefKind::None; 2],
+            k1cls: None,
+            swir5_cls: None,
+            swir5_for: None,
             dirty: true,
             out_phase: false,
             coord: CoordSys::Specimen,
@@ -967,6 +987,8 @@ impl App {
             st_dash_msg: String::new(),
             st_connect: false,
             st_mf: false,
+            st_k1c: false,
+            st_swir5: false,
             st_overlay: Default::default(),
             browser_w: 230.0,
             spec_w: 170.0,
@@ -1180,6 +1202,8 @@ impl App {
                 "st_legend" => self.st_legend = v != "0",
                 "st_connect" => self.st_connect = v == "1",
                 "st_mf" => self.st_mf = v == "1",
+                "st_k1c" => self.st_k1c = v == "1",
+                "st_swir5" => self.st_swir5 = v == "1",
                 "st_overlay" => {
                     if let Some(b) = prefs_ext::from_bits(v, 7) {
                         self.st_overlay = analysis_ui::StereoOverlay { mean: b[0], conf: b[1], planes: [b[2], b[3], b[4]], boot: b[5], boot_conf: b[6] };
@@ -1274,13 +1298,15 @@ impl App {
         let color_lines: String = (0..4).map(|i| format!("color{i}={}\n", prefs_ext::color_to_line(&self.color[i]))).collect();
         let b = |v: bool| u8::from(v);
         t += &format!(
-            "show_k={}\nst_data={}\nst_caption={}\nst_legend={}\nst_connect={}\nst_mf={}\nst_overlay={}\nexport={}\ncore_export={}\ngis_export={}\ncolor_own={}\ncolor_master={}\nspec_color_open={}\nplot_filter={}\nsv={}\n",
+            "show_k={}\nst_data={}\nst_caption={}\nst_legend={}\nst_connect={}\nst_mf={}\nst_k1c={}\nst_swir5={}\nst_overlay={}\nexport={}\ncore_export={}\ngis_export={}\ncolor_own={}\ncolor_master={}\nspec_color_open={}\nplot_filter={}\nsv={}\n",
             prefs_ext::bits(&self.show_k),
             b(self.st_data),
             b(self.st_caption),
             b(self.st_legend),
             b(self.st_connect),
             b(self.st_mf),
+            b(self.st_k1c),
+            b(self.st_swir5),
             prefs_ext::bits(&[self.st_overlay.mean, self.st_overlay.conf, self.st_overlay.planes[0], self.st_overlay.planes[1], self.st_overlay.planes[2], self.st_overlay.boot, self.st_overlay.boot_conf]),
             prefs_ext::bits(&self.export),
             b(self.cv.export),
@@ -1585,11 +1611,28 @@ impl App {
                 let (dev, kind) = deviation::compute(d, &self.derived, self.out_phase, self.alt.as_ref().and_then(|a| a.1.as_ref()));
                 self.dev = dev;
                 self.dev_kind = kind;
+                self.k1cls = deviation::k1_classes(d, &self.derived, self.out_phase, self.alt.as_ref().and_then(|a| a.1.as_ref()));
             } else {
                 self.dev.clear();
+                self.k1cls = None;
             }
+            self.swir5_for = None;
             self.dirty = false;
         }
+    }
+
+    fn refresh_swir5(&mut self) {
+        let key = self.doc.as_ref().and_then(|d| {
+            self.cv.hy.as_ref().map(|h| (d.path.clone(), std::sync::Arc::as_ptr(h) as usize))
+        });
+        if key == self.swir5_for {
+            return;
+        }
+        self.swir5_for = key;
+        self.swir5_cls = match (&self.doc, &self.cv.hy) {
+            (Some(d), Some(h)) => deviation::swir5_zones(d, self.alt.as_ref().and_then(|a| a.1.as_ref()), h),
+            _ => None,
+        };
     }
 
     /// The Specimens-panel / toolbar colour-coding is the general one: it applies to every plot that has markers and no
@@ -1642,6 +1685,7 @@ impl App {
                     vals[ams_core::params::K1_DEV] = v[0];
                     vals[ams_core::params::K3_DEV] = v[1];
                 }
+                vals[ams_core::params::PHASE_ANGLE] = ams_core::params::phase_angle(doc.specs[i].inphase.km, doc.specs[i].outphase.km);
                 Pt {
                     idx: i,
                     name: doc.specs[i].name.clone(),
@@ -2697,6 +2741,7 @@ impl App {
         }
         self.guard_quit(&ctx);
         self.refresh();
+        self.refresh_swir5();
         let mut actions = self.shortcuts(&ctx);
         self.handle_screenshot(&ctx);
 
@@ -2994,11 +3039,11 @@ impl App {
                 sep(ui);
                 if tool(ui, Icon::DataTable, "Data Table  F2", has, self.win_table, d) { actions.push(Action::DataTable) }
                 sep(ui);
-                if tool(ui, Icon::InPhase, "In-Phase AMS  F3", has, !self.out_phase, d) { actions.push(Action::Phase(false)) }
+                if tool(ui, Icon::InPhase, "In-Phase AMS  F3 (W switches between in-phase and out-of-phase)", has, !self.out_phase, d) { actions.push(Action::Phase(false)) }
                 // the slot of this button is always the big one, so nothing in the window moves when the out-of-phase
                 // data are switched on: the bigger icon and the fat red outline only fill it
                 let flagged = self.out_phase && self.oop_highlight;
-                let (clicked, r) = tool_slot(ui, Icon::OutPhase, "Out-of-Phase AMS  F4", has, self.out_phase, flagged, d);
+                let (clicked, r) = tool_slot(ui, Icon::OutPhase, "Out-of-Phase AMS  F4 (W switches between in-phase and out-of-phase)", has, self.out_phase, flagged, d);
                 if flagged { oop_rect = r; }
                 if clicked { actions.push(Action::Phase(true)) }
                 sep(ui);
@@ -3035,7 +3080,7 @@ impl App {
                 let mut disable = false;
                 let area = egui::Area::new(egui::Id::unique(("oop-hint", 0))).order(egui::Order::Tooltip).fixed_pos(oop_rect.left_bottom() + Vec2::new(0.0, 6.0)).show(&ctx, |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.label(RichText::new("Out-of-Phase AMS  F4").weak().small());
+                        ui.label(RichText::new("Out-of-Phase AMS  F4 (W switches)").weak().small());
                         ui.label(RichText::new("highlighted, so you don't forget what you're looking at :)").strong());
                         ui.add_space(4.0);
                         disable = ui.button("disable this feature").clicked();
@@ -3413,9 +3458,18 @@ impl App {
             let mut body = self.pane_frame(ui, prect, i, &d.names[i], th);
             // the settings of the three plot panes (the stereonet has none)
             let cfg: Option<PaneCfg> = (i >= 1).then(|| self.cfg(i - 1).clone());
-            let coloured = i == 0 || cfg.as_ref().map_or(false, |c| matches!(c.kind, XyKind::Scatter | XyKind::Line) || (i == 3 && c.polar));
-            let (cpts, crange) = if coloured { Self::colorized(&d.pts, &self.color[i], &d.class_cols, d.hy[i].as_deref()) } else { (d.pts.clone(), None) };
-            let show_bar = coloured && crange.is_some() && (i == 0 || cfg.as_ref().map_or(false, |c| c.legend));
+            let is_polar = i == 3 && cfg.as_ref().map_or(false, |c| c.polar);
+            let swir5_on = if i == 0 {
+                self.st_swir5
+            } else {
+                cfg.as_ref().map_or(false, |c| c.swir5 && (is_polar || matches!(c.kind, XyKind::Scatter | XyKind::Line)))
+            };
+            let coloured = i == 0 || cfg.as_ref().map_or(false, |c| matches!(c.kind, XyKind::Scatter | XyKind::Line) || is_polar);
+            let (mut cpts, crange) = if coloured { Self::colorized(&d.pts, &self.color[i], &d.class_cols, d.hy[i].as_deref()) } else { (d.pts.clone(), None) };
+            if swir5_on {
+                self.apply_swir5_colors(&mut cpts);
+            }
+            let show_bar = !swir5_on && coloured && crange.is_some() && (i == 0 || cfg.as_ref().map_or(false, |c| c.legend));
             if show_bar {
                 let bar = Rect::from_min_max(Pos2::new(body.min.x, body.max.y - 30.0), body.max);
                 body.max.y -= 30.0;
@@ -3423,7 +3477,8 @@ impl App {
             }
             let out = match i {
                 0 => {
-                    let o = StereoOpts { show: self.show_k, size: self.marker, data: self.st_data, caption: self.st_caption, legend: self.st_legend, connect: self.st_connect, foliation: self.st_mf, planes: self.plane_draws() };
+                    let sw = swir5_on.then(|| self.swir5_info(&cpts));
+                    let o = StereoOpts { show: self.show_k, size: self.marker, data: self.st_data, caption: self.st_caption, legend: self.st_legend, connect: self.st_connect, foliation: self.st_mf, planes: self.plane_draws(), k1_class: if self.st_k1c { self.k1cls.as_ref().map(|c| c.class.clone()) } else { None }, swir5: sw };
                     let out = plots::stereonet(ui, body, &cpts, &o, th, d.cs_label, &mut self.st_view);
                     if let Some(gs) = &d.overlay_gs {
                         let (c, r) = plots::net_geometry(body, &self.st_view);
@@ -3439,17 +3494,25 @@ impl App {
                     let k = i - 1;
                     // "Selection only": just the sub-specimens selected in the specimen list
                     let shown: Vec<Pt> = if c.sel_only { cpts.iter().filter(|p| p.selected).cloned().collect() } else { cpts.clone() };
+                    let sw = swir5_on.then(|| self.swir5_info(&shown));
+                    if let Some(sw) = &sw {
+                        if c.legend && !(c.gmm && !is_polar) {
+                            let bar = Rect::from_min_max(Pos2::new(body.min.x, body.max.y - 26.0), body.max);
+                            body.max.y -= 26.0;
+                            plots::swir_legend_bar(ui, bar, &sw.items, th);
+                        }
+                    }
                     const SALT: [&str; 3] = ["xy_a", "xy_b", "xy_c"];
                     const SALT_BIN: [&str; 3] = ["bn_a", "bn_b", "bn_c"];
                     // the bottom right pane (T vs Pj) can be a polar plot (T angle, Pj radius)
-                    if k == 2 && c.polar {
-                        plots::polar(ui, body, &shown, if self.use_p { 3 } else { 4 }, c.polar_log, self.marker, th, "polar", &mut self.views[k])
+                    if is_polar {
+                        plots::polar(ui, body, &shown, if self.use_p { 3 } else { 4 }, c.polar_log, self.marker, th, "polar", &mut self.views[k], sw.as_ref())
                     } else {
                     match c.kind {
                         XyKind::Histogram => plots::histogram(ui, body, &shown, c.bins, &c.hist, th, SALT[k]),
                         XyKind::Scatter | XyKind::Line => {
                             let line = c.kind == XyKind::Line;
-                            let spec = ScatterSpec { x: &c.x, y: &c.y, zero_line: c.zero, diagonal: c.diag, conf: c.conf, connect: c.connect || line, sort_x: line, fit: c.fit, gmm: c.gmm, salt: SALT[k] };
+                            let spec = ScatterSpec { x: &c.x, y: &c.y, zero_line: c.zero, diagonal: c.diag, conf: c.conf, connect: c.connect || line, sort_x: line, fit: c.fit, gmm: c.gmm, gmm_k: c.gmm_k, swir5: sw.as_ref(), salt: SALT[k] };
                             plots::scatter(ui, body, &shown, &spec, self.marker, th, &mut self.views[k])
                         }
                         kind => plots::binned_plot(ui, body, &shown, kind, &c.x, &c.y, c.bins, c.group, th, &mut self.views[k], SALT_BIN[k]),
@@ -3458,6 +3521,23 @@ impl App {
                 }
             };
             out
+    }
+
+    fn apply_swir5_colors(&self, pts: &mut [Pt]) {
+        for p in pts.iter_mut() {
+            p.color = self.swir5_cls.as_ref().and_then(|c| c.zones.get(p.idx).copied().flatten()).map(|z| {
+                let [r, g, b] = z.rgb();
+                Color32::from_rgb(r, g, b)
+            });
+        }
+    }
+
+    fn swir5_info(&self, pts: &[Pt]) -> plots::SwirLegend {
+        let has_iv = self.alt.as_ref().map_or(false, |a| a.1.is_some());
+        let spec_id = self.doc.as_ref().filter(|d| !d.synthetic).map(|d| core_pane::spec_id(&d.path)).unwrap_or_default();
+        let (items, note) = deviation::swir5_note(self.swir5_cls.as_ref(), pts, has_iv, &spec_id, self.cv.hy.is_some(), &self.cv.hy_err);
+        let zones = self.swir5_cls.as_ref().map(|c| c.zones.clone()).unwrap_or_default();
+        plots::SwirLegend { items, zones, note }
     }
 
     /// A click on a marker or a rubber band over markers selects those specimens.
@@ -4032,6 +4112,12 @@ impl App {
                                 ui.checkbox(&mut self.st_mf, "MF").on_hover_text("Magnetic foliation: a great circle perpendicular to each K3");
                             });
                             ui.checkbox(&mut self.st_data, RichText::new("Data points").strong());
+                            self.k1_class_ui(ui);
+                            egui::CollapsingHeader::new(RichText::new("Classification").small().weak()).id_salt("st-swir5").default_open(self.st_swir5).show(ui, |ui| {
+                                if swir5_checkbox(ui, &mut self.st_swir5) {
+                                    self.cv_hyper_load(ui.ctx());
+                                }
+                            });
                             ui.checkbox(&mut self.st_connect, "Connect symbols").on_hover_text("Join the points of each axis in file order");
                             ui.separator();
                             self.planes_ui(ui);
@@ -4122,16 +4208,39 @@ impl App {
                                             ui.checkbox(&mut c.legend, "Legend").on_hover_text("Show the colour scale below the plot");
                                         });
                                         // a little out of the way: closed unless it is on
-                                        if matches!(c.kind, XyKind::Scatter | XyKind::Line) {
-                                            egui::CollapsingHeader::new(RichText::new("Curve fit").small().weak()).id_salt(format!("xy-fit{i}")).default_open(c.fit || c.gmm).show(ui, |ui| {
-                                                ui.checkbox(&mut c.fit, "Bent power law (log-log)").on_hover_text("Fits log Y = a straight line in log X that bends smoothly into a second straight line, with no ceiling imposed (a ceiling shows only if the later slope is near 0), to the points on the plot, and draws it with the two slopes, the bend and the RMS. It is drawn as a straight power law when the bend is not worth its extra parameters (AIC). Both values must be above 0. For the F-test against Kmean in phase it rises as about Km^2.5 and then flattens; out of phase it is flat at low |Km| and then rises as about Km^2.");
-                                                ui.checkbox(&mut c.gmm, "Gaussian mixture, 2 clusters (log-log)").on_hover_text("Fits two Gaussian clusters, with their own shapes and sizes, to the points in log-log space (EM, best of 30 starts), draws their 1 and 2 sigma ellipses and centres, colours the points by cluster (blue: lower X, orange: higher X) and notes the weights, the centres and the AIC and BIC (also of one cluster, to compare). Both values must be above 0 and at least 20 points are needed. It groups the points by where they lie; it does not fit a curve.");
+                                        let is_polar = k == 2 && orig.polar;
+                                        if matches!(c.kind, XyKind::Scatter | XyKind::Line) || is_polar {
+                                            egui::CollapsingHeader::new(RichText::new("Curve fit & classification").small().weak()).id_salt(format!("xy-fit{i}")).default_open((!is_polar && (c.fit || c.gmm)) || c.swir5).show(ui, |ui| {
+                                                if !is_polar {
+                                                    ui.checkbox(&mut c.fit, "Bent power law (log-log)").on_hover_text("Fits log Y = a straight line in log X that bends smoothly into a second straight line, with no ceiling imposed (a ceiling shows only if the later slope is near 0), to the points on the plot, and draws it with the two slopes, the bend and the RMS. It is drawn as a straight power law when the bend is not worth its extra parameters (AIC). Both values must be above 0. For the F-test against Kmean in phase it rises as about Km^2.5 and then flattens; out of phase it is flat at low |Km| and then rises as about Km^2.");
+                                                    ui.horizontal(|ui| {
+                                                        ui.checkbox(&mut c.gmm, "Gaussian mixture (log-log)").on_hover_text("Fits Gaussian clusters, with their own shapes and sizes, to the points in log-log space (EM, best of 30 starts), draws their 1 and 2 sigma ellipses and centres, colours the points by cluster (numbered from the lowest X up: blue, orange, teal, purple, pink, brown) and notes the weights, the centres and the AIC and BIC (also of one cluster, to compare). Both values must be above 0 and at least 10 points per cluster are needed. It groups the points by where they lie; it does not fit a curve.");
+                                                        ui.add_enabled_ui(c.gmm, |ui| {
+                                                            egui::ComboBox::from_id_salt(format!("xy-gmmk{i}")).width(60.0).selected_text(format!("n={}", c.gmm_k)).show_ui(ui, |ui| {
+                                                                for k in 2..=pane_cfg::GMM_K_MAX {
+                                                                    ui.selectable_value(&mut c.gmm_k, k, format!("n={k}"));
+                                                                }
+                                                            }).response.on_hover_text("The number of clusters. Compare the AIC and BIC on the info icon of the plot between settings (the lower, the better the mixture describes the points for its size); a cluster count that only splits one blob in two will not lower the BIC.");
+                                                        });
+                                                    });
+                                                }
+                                                if swir5_checkbox(ui, &mut c.swir5) {
+                                                    self.cv_hyper_load(ui.ctx());
+                                                }
                                             });
                                         }
                                         ui.separator();
                                         self.pane_color_ui(ui, i, &format!("xy-color{i}"));
                                     }
                                 }
+                            }
+                            if k == 2 && orig.polar && !matches!(c.kind, XyKind::Scatter | XyKind::Line) {
+                                ui.separator();
+                                egui::CollapsingHeader::new(RichText::new("Curve fit & classification").small().weak()).id_salt(format!("xy-fit{i}")).default_open(c.swir5).show(ui, |ui| {
+                                    if swir5_checkbox(ui, &mut c.swir5) {
+                                        self.cv_hyper_load(ui.ctx());
+                                    }
+                                });
                             }
                             pane_edit = Some((orig, c, spec_tick, specific, reset));
                         }

@@ -6,11 +6,11 @@ use crate::ams::{Axes, Phase};
 /// The first 24 are the original's, in the order of its lists. The ones from 24 on (marked with `*`) belong to the
 /// M3ORE lab sheet and are not in Anisoft: volume-corrected mean susceptibility, Khan's L and F, Owens' H, the
 /// unnormalised K1..K3, the lineation plunge and the foliation dip and dip direction.
-pub const PARAM_LABELS: [&str; 37] = [
+pub const PARAM_LABELS: [&str; 38] = [
     "Kmean", "L", "F", "P", "Pj", "T", "U", "Q", "E", "K1", "K2", "K3", "K1_Dec", "K1_Inc", "K2_Dec", "K2_Inc", "K3_Dec", "K3_Inc",
     "FTest", "FTest_F12", "FTest_F23", "E12", "E23", "E13",
     "Kmean_vol*", "L_Khan*", "F_Khan*", "H_Owens*", "K1_unnorm*", "K2_unnorm*", "K3_unnorm*", "Lin_Plunge*", "Fol_Dip*", "Fol_DipDir*", "K_prime*",
-    "K1_dev*", "K3_dev*",
+    "K1_dev*", "K3_dev*", "Phase_Angle*",
 ];
 
 /// First index of the lab-sheet parameters.
@@ -36,9 +36,20 @@ pub const N_PARAMS: usize = PARAM_LABELS.len();
 /// specimen, so [`param_values_vol`] leaves them NaN and the program fills them in (see `alteration::deviations`).
 pub const K1_DEV: usize = 35;
 pub const K3_DEV: usize = 36;
+/// Index of the out-of-phase angle `atan(Km_out / Km_in)` in degrees (needs both phases, filled in by the app).
+pub const PHASE_ANGLE: usize = 37;
 
 pub fn is_deviation(i: usize) -> bool {
     i == K1_DEV || i == K3_DEV
+}
+
+/// Out-of-phase (loss) angle `atan(Km_out / Km_in)` in degrees; `NaN` when `Km_in` is zero or non-finite.
+pub fn phase_angle(km_in: f64, km_out: f64) -> f64 {
+    if km_in.is_finite() && km_out.is_finite() && km_in.abs() > 1e-18 {
+        (km_out / km_in).atan().to_degrees()
+    } else {
+        f64::NAN
+    }
 }
 
 /// Background colour class in the original's lists: 0 none, 1 K1 (pink), 2 K2 (green), 3 K3 (lavender), 4 shape (cyan).
@@ -49,7 +60,7 @@ pub fn param_class(i: usize) -> u8 {
         9 | 12 | 13 | 28 | 31 | 35 => 1,
         10 | 14 | 15 | 29 => 2,
         11 | 16 | 17 | 30 | 32 | 33 | 36 => 3,
-        24 | 34 => 5,
+        24 | 34 | 37 => 5,
         25..=27 => 4,
         _ => 0,
     }
@@ -99,7 +110,8 @@ pub fn param_values_vol(km: f64, ax: &Axes, ph: &Phase, vol_cm3: f64) -> [f64; N
     v[31] = ax.dec_inc[0].1;
     v[32] = 90.0 - ax.dec_inc[2].1;
     v[33] = if ax.dec_inc[2].0 > 180.0 { ax.dec_inc[2].0 - 180.0 } else { ax.dec_inc[2].0 + 180.0 };
-    v[34] = k_prime(l.km_vol, ax.k_norm);
+    // K' needs the axes normalised to a mean of 1, which they are not when the mean is <= 0 (see `Axes::from_tensor`)
+    v[34] = if ax.k_raw.iter().sum::<f64>() > 0.0 { k_prime(l.km_vol, ax.k_norm) } else { nan };
     v
 }
 
@@ -216,5 +228,37 @@ mod tests {
         let ax = Axes::from_tensor(&ph.tensor);
         let v = param_values(1.0, &ax, &ph);
         assert!(v[3].is_nan() && v[21].is_nan());
+    }
+
+    /// A tensor with a negative mean (an out-of-phase Km <= 0 with mixed signs, as in the real files): the axes keep their
+    /// stored values and order instead of flipping, and every shape parameter and K' stay blank.
+    #[test]
+    fn a_negative_mean_leaves_the_shape_blank_and_does_not_flip_the_axes() {
+        let ph = Phase { km: -4.2e-6, sd: [0.0; 3], tensor: sym(0.95, -0.40, -1.65, 0.0, 0.0, 0.0), ftest: [5.0, 2.0, 2.0] };
+        let ax = Axes::from_tensor(&ph.tensor);
+        assert!(ax.shape.is_none());
+        assert!(ax.k_norm[0] > ax.k_norm[1] && ax.k_norm[1] > ax.k_norm[2]);
+        assert!((ax.k_norm[0] - 0.95).abs() < 1e-12);
+        let v = param_values(ph.km, &ax, &ph);
+        for (i, name) in PARAM_LABELS.iter().enumerate().take(9).skip(1) {
+            assert!(v[i].is_nan(), "{name} = {}", v[i]);
+        }
+        for i in [25, 26, 27, 34] {
+            assert!(v[i].is_nan(), "{} = {}", PARAM_LABELS[i], v[i]);
+        }
+        // the directions and the F-tests are still there
+        assert!(v[12].is_finite() && v[19] == 2.0);
+        // the same for an all-negative (diamagnetic) tensor, whose order a negative mean would reverse
+        let dia = Axes::from_tensor(&sym(-1.0, -2.0, -3.0, 0.0, 0.0, 0.0));
+        assert!(dia.shape.is_none() && dia.k_norm[0] == -1.0);
+    }
+
+    #[test]
+    fn phase_angle_formula_and_edge_cases() {
+        assert_eq!(PARAM_LABELS[PHASE_ANGLE], "Phase_Angle*");
+        assert!((phase_angle(1e-3, 1e-3) - 45.0).abs() < 1e-12);
+        assert!((phase_angle(2.173688e-4, 1.939357e-6) - 0.5112).abs() < 1e-3);
+        assert!(phase_angle(1e-3, -1e-5) < 0.0);
+        assert!(phase_angle(0.0, 1e-5).is_nan() && phase_angle(f64::NAN, 1e-5).is_nan());
     }
 }

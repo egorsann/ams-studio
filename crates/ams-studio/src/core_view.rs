@@ -195,6 +195,190 @@ pub struct HyperDraw<'a> {
     pub look: &'a crate::hyper::Look,
 }
 
+/// One cube's AMS direction data for the 4 direction layers (bird's-eye K1/K3 and geographic K1/K3).
+#[derive(Clone, Debug)]
+pub struct DirCube {
+    /// Deviation of the reference axis (K1 or K3) from the background mean, degrees 0..90 (NaN if undefined).
+    pub dev: f64,
+    /// Principal axis (dec, inc) in degrees for [K1, K2, K3] in the layer's frame.
+    pub dec_inc: [(f64, f64); 3],
+    /// Whether [K1, K2, K3] pass their F-tests (overall F + F12/F23).
+    pub resolved: [bool; 3],
+    /// Optional great-circle points in unit-net coordinates for geographic vein planes.
+    pub planes: Vec<Vec<(f32, f32)>>,
+}
+
+/// Layer data for the 4 extra direction layers (`cm_dir_spec_bev`, `cm_dir_spec_bev_k3`, `cm_dir_geo`, `cm_dir_geo_k3`).
+pub struct DirDraw {
+    pub label: String,
+    pub is_k3: bool,
+    pub d_scale: f32,
+    pub mean_dec_inc: Option<(f64, f64)>,
+    pub cubes: HashMap<(u32, char), DirCube>,
+}
+
+/// Rock magnetic parameter colouring for the core viewer (value and colour per cube).
+pub struct ParamDraw {
+    pub label: String,
+    pub lo: f64,
+    pub hi: f64,
+    pub palette: u8,
+    pub d_scale: f32,
+    pub cubes: HashMap<(u32, char), (f64, Color32)>,
+}
+
+fn fmt_param_val(v: f64) -> String {
+    if !v.is_finite() {
+        return "-".into();
+    }
+    if v != 0.0 && (v.abs() < 0.01 || v.abs() >= 10000.0) {
+        format!("{v:.2E}")
+    } else {
+        format!("{v:.3}").trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn paint_param_cube(p: &egui::Painter, r: Rect, entry: Option<&(f64, Color32)>, th: &Theme) {
+    let fill = match entry {
+        Some(&(_, col)) => col,
+        None => if th.dark { Color32::from_gray(50) } else { Color32::from_gray(232) },
+    };
+    p.rect_filled(r, 0.0, fill);
+    p.rect_stroke(r, 0.0, Stroke::new(0.4, Color32::from_gray(120)), egui::StrokeKind::Inside);
+}
+
+/// Specimen frame re-viewed like the core photo (`BEV_RIGHT = +z`, `BEV_UP = -x`, `BEV_IN = +y`).
+pub fn specimen_bev(dec: f64, inc: f64) -> (f64, f64) {
+    let (d, i) = (dec.to_radians(), inc.to_radians());
+    let (vx, vy, vz) = (i.cos() * d.cos(), i.cos() * d.sin(), i.sin());
+    let (mut n2, mut e2, mut d2) = (-vx, vz, vy);
+    if d2 < -1e-9 {
+        n2 = -n2;
+        e2 = -e2;
+        d2 = -d2;
+    }
+    (e2.atan2(n2).to_degrees().rem_euclid(360.0), d2.clamp(0.0, 1.0).asin().to_degrees())
+}
+
+fn dir_fill(dev: f64, is_k3: bool, resolved: bool) -> Color32 {
+    if !dev.is_finite() {
+        return Color32::from_gray(225);
+    }
+    let t = 0.05 + 0.95 * (dev / 90.0).clamp(0.0, 1.0);
+    let g = if is_k3 { colorous::PURPLE_BLUE } else { colorous::YELLOW_ORANGE_BROWN };
+    let c = g.eval_continuous(t);
+    let a = if resolved { 255 } else { 72 };
+    Color32::from_rgba_unmultiplied(c.r, c.g, c.b, a)
+}
+
+fn paint_dir_cube(p: &egui::Painter, r: Rect, dc: Option<&DirCube>, dir: &DirDraw, th: &Theme) {
+    let Some(dc) = dc else {
+        p.rect_filled(r, 0.0, if th.dark { Color32::from_gray(50) } else { Color32::from_gray(232) });
+        p.rect_stroke(r, 0.0, Stroke::new(0.4, Color32::from_gray(120)), egui::StrokeKind::Inside);
+        return;
+    };
+    let ref_idx = if dir.is_k3 { 2 } else { 0 };
+    let ref_ok = dc.resolved[ref_idx];
+    p.rect_filled(r, 0.0, dir_fill(dc.dev, dir.is_k3, ref_ok));
+    let outline = if ref_ok { Color32::from_gray(85) } else { Color32::from_rgb(205, 55, 55) };
+    p.rect_stroke(r, 0.0, Stroke::new(if ref_ok { 0.5 } else { 0.9 }, outline), egui::StrokeKind::Inside);
+
+    let rad = 0.40 * r.width().min(r.height());
+    if rad < 3.0 {
+        return;
+    }
+    let ctr = r.center();
+    p.circle_filled(ctr, rad, Color32::from_rgba_unmultiplied(255, 255, 255, 230));
+    p.circle_stroke(ctr, rad, Stroke::new(0.5, Color32::BLACK));
+
+    for gc in &dc.planes {
+        if gc.len() >= 2 {
+            let pts: Vec<Pos2> = gc.iter().map(|&(gx, gy)| Pos2::new(ctr.x + gx * rad, ctr.y - gy * rad)).collect();
+            p.add(egui::Shape::line(pts, Stroke::new(0.6, Color32::from_rgba_unmultiplied(60, 60, 60, 95))));
+        }
+    }
+
+    // Deviation arrow from reference mean to cube axis
+    if ref_ok && dc.dev.is_finite() && dc.dev > 0.0 {
+        if let Some((md, mi)) = dir.mean_dec_inc {
+            let (ad, ai) = dc.dec_inc[ref_idx];
+            if ad.is_finite() && ai.is_finite() {
+                let to_v = |d: f64, i: f64| {
+                    let (dr, ir) = (d.to_radians(), i.to_radians());
+                    [ir.cos() * dr.sin(), ir.cos() * dr.cos(), ir.sin()]
+                };
+                let vm = to_v(md, mi);
+                let va = to_v(ad, ai);
+                let dot = vm[0] * va[0] + vm[1] * va[1] + vm[2] * va[2];
+                let ms = if dot >= 0.0 { vm } else { [-vm[0], -vm[1], -vm[2]] };
+                let minc = ms[2].clamp(-1.0, 1.0).asin().to_degrees();
+                let r0 = (2.0_f64).sqrt() * ((90.0 - minc) * 0.5).to_radians().sin();
+                let rm = r0.min(1.0);
+                let mdec = ms[0].atan2(ms[1]);
+                let (sx, sy) = (rm * mdec.sin(), rm * mdec.cos());
+                let (ex, ey) = ams_core::density::project(ad, ai);
+                let len = (ex - sx).hypot(ey - sy);
+                let gap = 1.2 * (0.085 / 0.40);
+                if len > gap * 1.2 {
+                    let alpha = (0.35 * (dc.dev / 90.0).min(1.0) * 255.0).round() as u8;
+                    let col = Color32::from_rgba_unmultiplied(0, 0, 0, alpha.max(25));
+                    let pts: Vec<Pos2> = if dir.is_k3 {
+                        let r1 = ex.hypot(ey);
+                        let th1 = ex.atan2(ey);
+                        let dth = (th1 - mdec + std::f64::consts::PI).rem_euclid(2.0 * std::f64::consts::PI) - std::f64::consts::PI;
+                        (0..32)
+                            .filter_map(|k| {
+                                let t = k as f64 / 31.0;
+                                let rr = (r0 + t * (r1 - r0)).min(1.0);
+                                let th = mdec + t * dth;
+                                let (px, py) = (rr * th.sin(), rr * th.cos());
+                                ((px - ex).hypot(py - ey) > gap).then(|| Pos2::new(ctr.x + px as f32 * rad, ctr.y - py as f32 * rad))
+                            })
+                            .collect()
+                    } else {
+                        let f = (len - gap) / len;
+                        vec![
+                            Pos2::new(ctr.x + sx as f32 * rad, ctr.y - sy as f32 * rad),
+                            Pos2::new(ctr.x + (sx + (ex - sx) * f) as f32 * rad, ctr.y - (sy + (ey - sy) * f) as f32 * rad),
+                        ]
+                    };
+                    if pts.len() >= 2 {
+                        p.add(egui::Shape::line(pts, Stroke::new(0.8, col)));
+                    }
+                }
+            }
+        }
+    }
+
+    let a = (0.085 * r.width().min(r.height())).max(1.5);
+    // K3 (blue circle), K2 (green triangle), K1 (red square, on top)
+    for kax in [2usize, 1, 0] {
+        let (dec, inc) = dc.dec_inc[kax];
+        if !(dec.is_finite() && inc.is_finite()) {
+            continue;
+        }
+        let (px, py) = ams_core::density::project(dec, inc);
+        let pos = Pos2::new(ctr.x + px as f32 * rad, ctr.y - py as f32 * rad);
+        let alpha = if dc.resolved[kax] { 255 } else { 64 };
+        match kax {
+            0 => {
+                p.rect_filled(Rect::from_center_size(pos, Vec2::splat(2.0 * a)), 0.0, Color32::from_rgba_unmultiplied(210, 35, 35, alpha));
+            }
+            1 => {
+                let tri = vec![
+                    Pos2::new(pos.x - a, pos.y + a),
+                    Pos2::new(pos.x + a, pos.y + a),
+                    Pos2::new(pos.x, pos.y - a),
+                ];
+                p.add(egui::Shape::convex_polygon(tri, Color32::from_rgba_unmultiplied(30, 155, 50, alpha), Stroke::NONE));
+            }
+            _ => {
+                p.circle_filled(pos, a * 0.9, Color32::from_rgba_unmultiplied(35, 80, 210, alpha));
+            }
+        }
+    }
+}
+
 fn rgb(c: [u8; 3]) -> Color32 {
     Color32::from_rgb(c[0], c[1], c[2])
 }
@@ -273,7 +457,7 @@ pub fn cubes_in_view(rect: Rect, cubes: &[Cube], view: &View) -> (f32, Vec<usize
 }
 
 /// `textures` hold the decoded photos; `selected` / `active` are per record of the open file.
-pub fn draw(ui: &mut Ui, rect: Rect, cubes: &[Cube], textures: &HashMap<(u32, char), TextureHandle>, selected: &[bool], active: &[bool], view: &mut View, th: &Theme, specimen: &str, hy: Option<&HyperDraw>) -> PlotOut {
+pub fn draw(ui: &mut Ui, rect: Rect, cubes: &[Cube], textures: &HashMap<(u32, char), TextureHandle>, selected: &[bool], active: &[bool], view: &mut View, th: &Theme, specimen: &str, hy: Option<&HyperDraw>, dir: Option<&DirDraw>, param: Option<&ParamDraw>) -> PlotOut {
     let pa = ui.painter_at(rect);
     pa.rect_filled(rect, 2.0, th.canvas());
     let mut out = PlotOut::default();
@@ -339,7 +523,15 @@ pub fn draw(ui: &mut Ui, rect: Rect, cubes: &[Cube], textures: &HashMap<(u32, ch
         }
         let sel = c.recs.iter().any(|&i| selected.get(i).copied().unwrap_or(false));
         let act = c.recs.is_empty() || c.recs.iter().any(|&i| active.get(i).copied().unwrap_or(true));
-        if let Some(h) = hy {
+        if let Some(d) = dir {
+            let k = if c.letter == 'D' { d.d_scale } else { 1.0 };
+            let rr = Rect::from_center_size(r.center(), r.size() * k);
+            paint_dir_cube(&clip, rr, d.cubes.get(&(c.slice, c.letter)), d, th);
+        } else if let Some(pm) = param {
+            let k = if c.letter == 'D' { pm.d_scale } else { 1.0 };
+            let rr = Rect::from_center_size(r.center(), r.size() * k);
+            paint_param_cube(&clip, rr, pm.cubes.get(&(c.slice, c.letter)), th);
+        } else if let Some(h) = hy {
             // the cubes of the dashboard's cube map: a D cube smaller, about its own centre
             let k = if c.letter == 'D' { h.look.d_scale } else { 1.0 };
             let rr = Rect::from_center_size(r.center(), r.size() * k);
@@ -361,11 +553,25 @@ pub fn draw(ui: &mut Ui, rect: Rect, cubes: &[Cube], textures: &HashMap<(u32, ch
         }
         if !c.recs.is_empty() && side > 20.0 {
             // on colour faces the letter is dark or light as the colour needs; on a photo it is white
-            let ink = match hy.and_then(|h| h.faces.get(&(c.slice, c.letter))).map(|f| &f[0]) {
-                Some(crate::hyper::Face::Value(_, col)) if (0.299 * col[0] as f32 + 0.587 * col[1] as f32 + 0.114 * col[2] as f32) > 150.0 => Color32::from_rgba_unmultiplied(20, 20, 20, 200),
-                Some(crate::hyper::Face::NoTrough) | Some(crate::hyper::Face::NotMeasured) => Color32::from_rgba_unmultiplied(20, 20, 20, 200),
-                None if hy.is_some() => Color32::from_rgba_unmultiplied(20, 20, 20, 200),
-                _ => Color32::from_rgba_unmultiplied(255, 255, 255, 220),
+            let ink = if let Some(d) = dir {
+                match d.cubes.get(&(c.slice, c.letter)) {
+                    Some(dc) if dc.dev.is_finite() && dc.dev > 45.0 && dc.resolved[if d.is_k3 { 2 } else { 0 }] => Color32::from_rgba_unmultiplied(255, 255, 255, 220),
+                    _ => Color32::from_rgba_unmultiplied(20, 20, 20, 200),
+                }
+            } else if let Some(pm) = param {
+                match pm.cubes.get(&(c.slice, c.letter)) {
+                    Some(&(_, col)) if (0.299 * col.r() as f32 + 0.587 * col.g() as f32 + 0.114 * col.b() as f32) > 150.0 => Color32::from_rgba_unmultiplied(20, 20, 20, 200),
+                    None if th.dark => Color32::from_rgba_unmultiplied(255, 255, 255, 220),
+                    None => Color32::from_rgba_unmultiplied(20, 20, 20, 200),
+                    _ => Color32::from_rgba_unmultiplied(255, 255, 255, 220),
+                }
+            } else {
+                match hy.and_then(|h| h.faces.get(&(c.slice, c.letter))).map(|f| &f[0]) {
+                    Some(crate::hyper::Face::Value(_, col)) if (0.299 * col[0] as f32 + 0.587 * col[1] as f32 + 0.114 * col[2] as f32) > 150.0 => Color32::from_rgba_unmultiplied(20, 20, 20, 200),
+                    Some(crate::hyper::Face::NoTrough) | Some(crate::hyper::Face::NotMeasured) => Color32::from_rgba_unmultiplied(20, 20, 20, 200),
+                    None if hy.is_some() => Color32::from_rgba_unmultiplied(20, 20, 20, 200),
+                    _ => Color32::from_rgba_unmultiplied(255, 255, 255, 220),
+                }
             };
             clip.text(r.left_top() + Vec2::new(3.0, 2.0), Align2::LEFT_TOP, c.name(), FontId::proportional(9.5), ink);
         }
@@ -391,10 +597,23 @@ pub fn draw(ui: &mut Ui, rect: Rect, cubes: &[Cube], textures: &HashMap<(u32, ch
         if !c.recs.is_empty() {
             clip.rect_stroke(r, 2.0, Stroke::new(1.6, th.accent), egui::StrokeKind::Outside);
         }
-        let vals = hy.map(|h| match h.faces.get(&(c.slice, c.letter)) {
-            Some(f) => format!("   {}: bottom {}, back {}, front {}, left {}, right {} ({})", h.row.short, face_text(&f[0]), face_text(&f[1]), face_text(&f[2]), face_text(&f[3]), face_text(&f[4]), h.row.unit),
-            None => format!("   {}: not measured", h.row.short),
-        });
+        let vals = if let Some(d) = dir {
+            d.cubes.get(&(c.slice, c.letter)).map(|dc| {
+                let ax = if d.is_k3 { "K3" } else { "K1" };
+                let dev_s = if dc.dev.is_finite() { format!("{:.1}\u{b0}", dc.dev) } else { "-".into() };
+                format!("   {ax} dev: {dev_s}   K1 {:.0}/{:.0}   K3 {:.0}/{:.0}", dc.dec_inc[0].0, dc.dec_inc[0].1, dc.dec_inc[2].0, dc.dec_inc[2].1)
+            })
+        } else if let Some(pm) = param {
+            Some(match pm.cubes.get(&(c.slice, c.letter)) {
+                Some(&(v, _)) => format!("   {}: {}", pm.label, fmt_param_val(v)),
+                None => format!("   {}: undefined", pm.label),
+            })
+        } else {
+            hy.map(|h| match h.faces.get(&(c.slice, c.letter)) {
+                Some(f) => format!("   {}: bottom {}, back {}, front {}, left {}, right {} ({})", h.row.short, face_text(&f[0]), face_text(&f[1]), face_text(&f[2]), face_text(&f[3]), face_text(&f[4]), h.row.unit),
+                None => format!("   {}: not measured", h.row.short),
+            })
+        };
         out.hover = Some(format!("{specimen}  {}{}{}", c.name(), if c.recs.is_empty() { "   (no AMS record)" } else { "" }, vals.unwrap_or_default()));
         if ui.input(|i| i.modifiers.alt) {
             label_box(&pa, rect, r.center(), format!("{}  {specimen}", c.name()), th);
@@ -435,7 +654,32 @@ pub fn draw(ui: &mut Ui, rect: Rect, cubes: &[Cube], textures: &HashMap<(u32, ch
             pa.text(Pos2::new(x, rect.max.y - 2.0), Align2::CENTER_BOTTOM, sl.to_string(), FontId::proportional(10.0), th.faint());
         }
     }
-    if let Some(h) = hy {
+    if let Some(d) = dir {
+        let bar = Rect::from_min_size(Pos2::new(rect.min.x + 26.0, rect.min.y + 6.0), Vec2::new(110.0, 9.0));
+        let steps = 28;
+        for i in 0..steps {
+            let x0 = bar.min.x + bar.width() * i as f32 / steps as f32;
+            let c = dir_fill(90.0 * (i as f64 + 0.5) / steps as f64, d.is_k3, true);
+            pa.rect_filled(Rect::from_min_max(Pos2::new(x0, bar.min.y), Pos2::new(x0 + bar.width() / steps as f32 + 0.5, bar.max.y)), 0.0, c);
+        }
+        pa.rect_stroke(bar, 0.0, Stroke::new(0.6, th.faint()), egui::StrokeKind::Inside);
+        pa.text(Pos2::new(bar.min.x, bar.max.y + 1.0), Align2::LEFT_TOP, "0", FontId::proportional(9.5), th.ink());
+        pa.text(Pos2::new(bar.max.x, bar.max.y + 1.0), Align2::RIGHT_TOP, "90\u{b0}", FontId::proportional(9.5), th.ink());
+        let mean_s = d.mean_dec_inc.map(|(md, mi)| format!("  |  mean {md:.0}/{mi:.0}")).unwrap_or_default();
+        pa.text(Pos2::new(bar.max.x + 8.0, bar.center().y), Align2::LEFT_CENTER, format!("{}{mean_s}", d.label), FontId::proportional(10.5), th.ink());
+    } else if let Some(pm) = param {
+        let bar = Rect::from_min_size(Pos2::new(rect.min.x + 26.0, rect.min.y + 6.0), Vec2::new(110.0, 9.0));
+        let steps = 28;
+        for i in 0..steps {
+            let x0 = bar.min.x + bar.width() * i as f32 / steps as f32;
+            let c = crate::plots::palette_color(pm.palette, (i as f64 + 0.5) / steps as f64);
+            pa.rect_filled(Rect::from_min_max(Pos2::new(x0, bar.min.y), Pos2::new(x0 + bar.width() / steps as f32 + 0.5, bar.max.y)), 0.0, c);
+        }
+        pa.rect_stroke(bar, 0.0, Stroke::new(0.6, th.faint()), egui::StrokeKind::Inside);
+        pa.text(Pos2::new(bar.min.x, bar.max.y + 1.0), Align2::LEFT_TOP, fmt_param_val(pm.lo), FontId::proportional(9.5), th.ink());
+        pa.text(Pos2::new(bar.max.x, bar.max.y + 1.0), Align2::RIGHT_TOP, fmt_param_val(pm.hi), FontId::proportional(9.5), th.ink());
+        pa.text(Pos2::new(bar.max.x + 8.0, bar.center().y), Align2::LEFT_CENTER, &pm.label, FontId::proportional(10.5), th.ink());
+    } else if let Some(h) = hy {
         // the colour bar of the parameter: its short name, the scale and the unit
         let bar = Rect::from_min_size(Pos2::new(rect.min.x + 26.0, rect.min.y + 6.0), Vec2::new(110.0, 9.0));
         let steps = 28;
@@ -561,5 +805,18 @@ mod tests {
         let mut v = View::default();
         zoom_to_area(&mut v, inner, inner, 20.0);
         assert_eq!(v.zoom, 1.0);
+    }
+
+    #[test]
+    fn specimen_bev_matches_dashboard_worked_example() {
+        // K1 at +z (inc 90) -> photo view right (dec 90, inc 0)
+        let (d1, i1) = specimen_bev(0.0, 90.0);
+        assert!((d1 - 90.0).abs() < 1e-6 && i1.abs() < 1e-6, "K1: {d1}, {i1}");
+        // K2 at -y (dec 270, inc 0) -> photo view centre (inc 90)
+        let (_, i2) = specimen_bev(270.0, 0.0);
+        assert!((i2 - 90.0).abs() < 1e-6, "K2 inc: {i2}");
+        // K3 at +x (dec 0, inc 0) -> photo view bottom (dec 180, inc 0)
+        let (d3, i3) = specimen_bev(0.0, 0.0);
+        assert!((d3 - 180.0).abs() < 1e-6 && i3.abs() < 1e-6, "K3: {d3}, {i3}");
     }
 }
