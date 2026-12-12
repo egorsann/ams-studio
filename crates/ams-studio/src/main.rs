@@ -220,7 +220,7 @@ fn main() -> eframe::Result {
             .with_maximized(maximized)
             .with_min_inner_size([760.0, 480.0])
             .with_icon(std::sync::Arc::new(egui::IconData { rgba: icon::rgba(256), width: 256, height: 256 }))
-            .with_title("AMS Studio")
+            .with_title(format!("AMS Studio {}", env!("CARGO_PKG_VERSION")))
             .with_app_id("ams-studio");
     // the window reopens where it was (the same screen, when the same screens are connected)
     if let Some(p) = app::saved_window_pos() {
