@@ -584,6 +584,8 @@ pub struct App {
     arm_status: String,
     /// how many pop-out frames the debug print has written (see AMS_STUDIO_ARM_DEBUG)
     pop_dbg: u8,
+    /// frames since the last popped-out window appeared; drives the settle repaints above
+    pop_settle: u32,
     /// set once a popped-out window reported a real height; until then the app repaints every frame so the window
     /// cannot idle away on the empty layout of its first frame
     pop_awake: bool,
@@ -955,6 +957,7 @@ impl App {
             arm_err: None,
             arm_status: String::new(),
             pop_dbg: 0,
+            pop_settle: 0,
             pop_awake: false,
             popped: vec![],
             palette: Default::default(),
@@ -3748,6 +3751,17 @@ impl App {
         });
         let popped_now: Vec<PaneId> = self.popped.iter().map(|(p, _)| *p).collect();
         self.pop_init.retain(|p, _| popped_now.contains(p));
+        // a popped-out window only paints when something asks for it: with the ARM view off there is no child
+        // process finishing, so ask for a short settle of frames - without this the window idles on an early
+        // frame and the toggle row never reaches the screen (the ON state was kept awake by accident)
+        if !popped_now.is_empty() {
+            self.pop_settle = self.pop_settle.saturating_add(1);
+            if self.pop_settle < 30 {
+                ctx.request_repaint();
+            }
+        } else {
+            self.pop_settle = 0;
+        }
         if !self.pop_awake && !popped_now.is_empty() {
             ctx.request_repaint();
         }
@@ -3794,24 +3808,41 @@ impl App {
                 let mut header_on = false;
                 // the row is drawn first, while the cursor still sits at the top of the window: the full-window
                 // allocate below would put anything after it outside the visible area
-                if id == PaneId::Stereo && self.arm_view {
+                // the row is there whether the ARM view is on or off - without it the window had no way to turn the
+                // feature on (v0.5.1 shipped a toggle that only existed after something else had enabled it)
+                if id == PaneId::Stereo {
                     header_on = true;
                     ui.horizontal(|ui| {
-                        if ui.add(egui::Button::selectable(true, "ARM view")).on_hover_text("Show the stereonet as ARM Studio draws it (rendered by the arm-studio binary for the selected specimen); click to switch back to the AMS view").clicked() {
-                            self.arm_view = false;
+                        let on = self.arm_view;
+                        if ui
+                            .add(egui::Button::selectable(on, "ARM view"))
+                            .on_hover_text(if on {
+                                "Show the stereonet as ARM Studio draws it (rendered by the arm-studio binary for the selected specimen); click to switch back to the AMS view"
+                            } else {
+                                "Render the stereonet of the selected specimen with the arm-studio binary and show it in this window instead of the plot; click to turn the ARM view on"
+                            })
+                            .clicked()
+                        {
+                            self.arm_view = !on;
+                            if !self.arm_view {
+                                self.arm_tex = None;
+                            }
                         }
-                        if !self.arm_status.is_empty() {
+                        if on && !self.arm_status.is_empty() {
                             ui.label(RichText::new(self.arm_status.clone()).weak().small());
                         }
                     });
-                    if let Some((tid, _)) = &self.arm_tex {
-                        arm_tex = Some(tid.clone());
+                    if self.arm_view {
+                        if let Some((tid, _)) = &self.arm_tex {
+                            arm_tex = Some(tid.clone());
+                        }
                     }
                 }
                 ui.allocate_rect(rect, Sense::hover());
                 let mut inner = rect.shrink(6.0);
                 if header_on {
-                    inner.max.y -= ARM_HEAD;
+                    // the band goes under the row: reserving at the bottom let pane_frame paint the card over it
+                    inner.min.y += ARM_HEAD;
                 }
                 let out = match id {
                     PaneId::Core => {

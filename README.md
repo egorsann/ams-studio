@@ -255,6 +255,7 @@ The list of parameters is not kept in AMS Studio: it is read from the dashboard 
 `Shift+Ctrl+Space` pops the pane under the pointer (a plot, the stereonet, the core viewer or the GIS viewer) out into a window of its own that can go to another screen, and the same keys inside that window (or closing it) put it back. With the pointer over nothing it acts on the GIS viewer as before.
 
 **ARM view.** Inside the popped-out stereonet window there is an **ARM view** button at the top — only in that window; the docked card keeps its usual look. Pressing it shows, instead of the AMS stereonet, the stereonet ARM Studio draws for the selected specimen (the first active one when nothing is selected): the `arm-studio` binary renders it headless (`--stereo-png`) into a temporary cache and the window shows the picture; while it renders a small line says so, and an error of the render appears there too. Pressing the button again goes back to the AMS view. The binary is looked for in `ARM_STUDIO_BIN`, then on `PATH`, then in `~/.local/bin/arm-studio`; *Geographic* is sent to ARM's geographic net and every other coordinate system to ARM's specimen net. When the file open here does not hold that specimen (the two programs keep their data in different formats), the binary searches the same folder for a run that does, by specimen name.
+The toggle row sits at the top of that window whether the ARM view is on or off, so there is always a way to turn it on (v0.5.1 shipped the row only once something else had enabled it).
 
 ## Coordinates of specimens that share a folder
 
