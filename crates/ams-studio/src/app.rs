@@ -574,6 +574,12 @@ pub struct App {
     /// The GIS viewer lives in a window of its own (that can be moved to another screen) instead of in the panes, and
     /// where that window was last: x, y, width, height.
     gis_popped: bool,
+    /// the "ARM view" toggle of the popped-out stereonet window; only that window carries it
+    arm_view: bool,
+    /// the render currently asked for (key, expected png) and what came of earlier ones
+    arm_job: Option<(String, std::path::PathBuf)>,
+    arm_tex: Option<(egui::TextureHandle, std::path::PathBuf)>,
+    arm_err: Option<String>,
     /// Panes other than the GIS viewer that are out of the window, in windows of their own, with the last position and size of each.
     popped: Vec<(PaneId, Option<[f32; 4]>)>,
     palette: palette::PaletteState,
@@ -936,6 +942,10 @@ impl App {
             layout_order: pane_layout::default_order(),
             gis_on: false,
             gis_popped: false,
+            arm_view: false,
+            arm_job: None,
+            arm_tex: None,
+            arm_err: None,
             popped: vec![],
             palette: Default::default(),
             gis_win: None,
@@ -3590,6 +3600,112 @@ impl App {
         }
     }
 
+    /// Where the ARM Studio binary lives, for the pop-out's ARM view: an environment override first, then PATH, then
+    /// the usual install place.
+    fn arm_bin() -> Option<std::path::PathBuf> {
+        if let Some(p) = std::env::var_os("ARM_STUDIO_BIN") {
+            let p = std::path::PathBuf::from(p);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+        let exe = if cfg!(windows) { "arm-studio.exe" } else { "arm-studio" };
+        if let Some(paths) = std::env::var_os("PATH") {
+            for d in std::env::split_paths(&paths) {
+                let p = d.join(exe);
+                if p.exists() {
+                    return Some(p);
+                }
+            }
+        }
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+        let p = std::path::PathBuf::from(home).join(".local/bin/arm-studio");
+        p.exists().then_some(p)
+    }
+
+    /// The specimen the ARM view would show: the first selected one, or the first active one when nothing is selected.
+    fn arm_key(&self) -> Option<(String, std::path::PathBuf, String, &'static str)> {
+        let d = self.doc.as_ref()?;
+        let i = (0..d.specs.len()).find(|&i| d.selected[i]).or_else(|| (0..d.specs.len()).find(|&i| d.active[i]))?;
+        let coord = if matches!(self.coord, CoordSys::Geographic) { "geo" } else { "spec" };
+        Some((format!("{}|{}|{}", d.path.display(), d.specs[i].name, coord), d.path.clone(), d.specs[i].name.clone(), coord))
+    }
+
+    /// One pass of the ARM view: ask the arm-studio binary to render the stereonet of the selected specimen into the
+    /// cache when it is missing or older than the data file, and load the result as a texture. Called once per frame
+    /// from `pane_popouts`, so a missing picture never blocks the window.
+    fn arm_tick(&mut self, ctx: &egui::Context) {
+        if !self.arm_view || !self.popped.iter().any(|(p, _)| matches!(p, PaneId::Stereo)) {
+            return;
+        }
+        let Some((key, file, cube, coord)) = self.arm_key() else { return };
+        let dir = std::env::temp_dir().join("ams-arm-view");
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(&key, &mut h);
+        let tag = format!("{:016x}", std::hash::Hasher::finish(&mut h));
+        let safe: String = cube.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '.' { c } else { '_' }).collect();
+        let png = dir.join(format!("arm-{tag}-{safe}.png"));
+        let errf = dir.join(format!("arm-{tag}-{safe}.err"));
+        let mtime = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
+        let fresh = std::fs::metadata(&png)
+            .and_then(|m| m.modified())
+            .ok()
+            .zip(mtime)
+            .map_or(false, |(pm, fm)| pm >= fm);
+        if !fresh && self.arm_job.as_ref().map_or(true, |(k, _)| *k != key) {
+            match Self::arm_bin() {
+                Some(bin) => {
+                    let _ = std::fs::remove_file(&errf);
+                    let tmp = dir.join(format!("arm-{tag}-{safe}.part.png"));
+                    let png2 = png.clone();
+                    let errf2 = errf.clone();
+                    self.arm_job = Some((key.clone(), png2.clone()));
+                    std::thread::spawn(move || {
+                        let out = std::process::Command::new(bin)
+                            .args(["--stereo-png", &tmp.to_string_lossy(), &file.to_string_lossy(), &cube, "--coord", coord])
+                            .output();
+                        match out {
+                            Ok(o) if o.status.success() => {
+                                let _ = std::fs::rename(&tmp, &png2);
+                            }
+                            Ok(o) => {
+                                let _ = std::fs::write(&errf2, String::from_utf8_lossy(&o.stderr).trim().to_string());
+                            }
+                            Err(e) => {
+                                let _ = std::fs::write(&errf2, e.to_string());
+                            }
+                        };
+                    });
+                }
+                None => {
+                    self.arm_err = Some("the arm-studio binary was not found (set ARM_STUDIO_BIN)".to_string());
+                    return;
+                }
+            }
+        }
+        if let Some((_, p)) = &self.arm_job {
+            if p == &png && p.exists() {
+                match image::open(p) {
+                    Ok(img) => {
+                        let rgba = img.to_rgba8();
+                        let col = egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
+                        let id = ctx.load_texture(format!("ams-arm-view-{tag}-{safe}"), col, egui::TextureOptions::LINEAR);
+                        self.arm_tex = Some((id, p.clone()));
+                        self.arm_err = None;
+                    }
+                    Err(e) => self.arm_err = Some(format!("the rendered png could not be read: {e}")),
+                }
+                self.arm_job = None;
+            } else if errf.exists() {
+                self.arm_err = std::fs::read_to_string(&errf).ok().map(|t| t.trim().to_string());
+                self.arm_job = None;
+            }
+        }
+    }
+
     /// The panes that are popped out, each in a native window of its own (movable to another screen). Closing the window and
     /// Shift+Ctrl+Space inside it put the pane back.
     pub(super) fn pane_popouts(&mut self, ctx: &egui::Context) {
@@ -3602,6 +3718,7 @@ impl App {
         });
         let popped_now: Vec<PaneId> = self.popped.iter().map(|(p, _)| *p).collect();
         self.pop_init.retain(|p, _| popped_now.contains(p));
+        self.arm_tick(ctx);
         let list: Vec<(PaneId, Option<[f32; 4]>)> = self.popped.clone();
         let th = self.theme();
         for (id, geom) in list {
@@ -3628,6 +3745,26 @@ impl App {
                 let rect = ui.available_rect_before_wrap();
                 ui.painter().rect_filled(rect, 0.0, ui.visuals().panel_fill);
                 ui.allocate_rect(rect, Sense::hover());
+                // the ARM view toggle lives in this window only; the docked card keeps no such button
+                let mut arm_tex: Option<egui::TextureHandle> = None;
+                if id == PaneId::Stereo && self.arm_view {
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::selectable(true, "ARM view")).on_hover_text("Show the stereonet as ARM Studio draws it (rendered by the arm-studio binary for the selected specimen); click to switch back to the AMS view").clicked() {
+                            self.arm_view = false;
+                        }
+                        let st = match (&self.arm_err, &self.arm_tex) {
+                            (Some(e), _) => format!("ARM view: {e}"),
+                            (None, None) => "ARM view: rendering the stereonet...".to_string(),
+                            (None, Some(_)) => String::new(),
+                        };
+                        if !st.is_empty() {
+                            ui.label(RichText::new(st).weak().small());
+                        }
+                    });
+                    if let Some((tid, _)) = &self.arm_tex {
+                        arm_tex = Some(tid.clone());
+                    }
+                }
                 let inner = rect.shrink(6.0);
                 let out = match id {
                     PaneId::Core => {
@@ -3636,9 +3773,17 @@ impl App {
                         toggled = o.toggle.clone();
                         o
                     }
-                    PaneId::Stereo => {
+                    PaneId::Stereo if arm_tex.is_none() => {
                         let d = self.slot_data();
                         self.plot_slot(ui, 0, inner, &d, &th)
+                    }
+                    PaneId::Stereo => {
+                        // the ARM view: the rendered png fills the window instead of the plot slot
+                        let avail = ui.available_size();
+                        if let Some(tid) = &arm_tex {
+                            ui.add(egui::Image::from_texture(tid).max_size(avail - Vec2::splat(4.0)));
+                        }
+                        plots::PlotOut::default()
                     }
                     PaneId::Plot(k) => {
                         let d = self.slot_data();

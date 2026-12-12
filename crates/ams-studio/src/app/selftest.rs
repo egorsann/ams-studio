@@ -506,6 +506,14 @@ pub fn run(out: &Path) -> usize {
             h.check(&format!("{id:?} popped by the shortcut"), h.app.popped.iter().any(|(p, _)| *p == id), "not popped".to_string());
             h.step(&format!("dock {id:?} again"), move |a, _| a.toggle_pane_pop(id));
         }
+        // the ARM view toggle of that window reacts to the selection (the render itself is a child process)
+        h.step("pop out Stereo for the ARM view", move |a, _| a.toggle_pane_pop(PaneId::Stereo));
+        h.frames(2, big);
+        h.step("the ARM view toggle turns on", |a, _| a.arm_view = true);
+        h.frames(8, big);
+        h.check("the ARM view reacted (job, picture or message)", h.app.arm_job.is_some() || h.app.arm_tex.is_some() || h.app.arm_err.is_some(), "nothing happened".to_string());
+        h.step("dock Stereo again", move |a, _| a.toggle_pane_pop(PaneId::Stereo));
+        h.step("the ARM view toggle turns off", |a, _| a.arm_view = false);
         h.app.gis_on = false;
         h.app.cv.on = false;
         h.app.popped.clear();
