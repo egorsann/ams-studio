@@ -21,7 +21,7 @@ const DEFAULT_NEEDLE: &str = "cube_crops";
 
 /// The 4 direction layers from the AMS dashboard code (`cm_dir_*`), appended after the hyperspectral layers.
 /// `(key, menu label, is_k3, is_geographic)`
-const DIR_LAYERS: [(&str, &str, bool, bool); 4] = [
+pub(super) const DIR_LAYERS: [(&str, &str, bool, bool); 4] = [
     ("cm_dir_spec_bev", "Bird's-eye K1 (photo view)", false, false),
     ("cm_dir_spec_bev_k3", "Bird's-eye K3 (photo view)", true, false),
     ("cm_dir_geo", "Geographic K1", false, true),

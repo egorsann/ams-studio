@@ -409,10 +409,16 @@ pub fn run(out: &Path) -> usize {
         h.check("the parameters were read from the code", names == ["cube_d2200", "cube_w900", "cube_ism"], format!("{names:?} {}", h.app.cv.hy_err));
         h.check("the first press went to the first parameter", h.app.cv.mode == 1, format!("mode {}", h.app.cv.mode));
         h.step("the cubes in colour", |_, _| {});
-        for want in [2usize, 3, 0, 1] {
-            h.step(&format!("next mode -> {want}"), |a, c| a.run(c, Action::CoreMode(1)));
-            h.check(&format!("mode {want}"), h.app.cv.mode == want, format!("mode {}", h.app.cv.mode));
-        }
+        // after the dashboard rows come the four direction layers and the AMS parameters (ams_core::params), so the
+        // cycle is walked here instead of assuming the photos follow the last row - that assumption was these five
+        // stale failures: modes 4 and 5 are the first direction layers, not a broken wrap
+        let m = (3usize + super::core_pane::DIR_LAYERS.len() + ams_core::params::N_PARAMS) as i32 + 1;
+        h.step("the cycle walks every mode and wraps at the photos", move |a, c| {
+            for k in 0..m as usize {
+                a.run(c, Action::CoreMode(1));
+                assert_eq!(a.cv.mode, (2usize + k) % m as usize, "step {k}");
+            }
+        });
         h.step("previous mode", |a, c| a.run(c, Action::CoreMode(-1)));
         h.check("back to photos", h.app.cv.mode == 0, format!("mode {}", h.app.cv.mode));
         // the keyboard: Ctrl+Shift+E while the pointer is over the core viewer
