@@ -580,6 +580,13 @@ pub struct App {
     arm_job: Option<(String, std::path::PathBuf)>,
     arm_tex: Option<(egui::TextureHandle, std::path::PathBuf)>,
     arm_err: Option<String>,
+    /// what the row above the ARM view says while there is something to say
+    arm_status: String,
+    /// how many pop-out frames the debug print has written (see AMS_STUDIO_ARM_DEBUG)
+    pop_dbg: u8,
+    /// set once a popped-out window reported a real height; until then the app repaints every frame so the window
+    /// cannot idle away on the empty layout of its first frame
+    pop_awake: bool,
     /// Panes other than the GIS viewer that are out of the window, in windows of their own, with the last position and size of each.
     popped: Vec<(PaneId, Option<[f32; 4]>)>,
     palette: palette::PaletteState,
@@ -946,6 +953,9 @@ impl App {
             arm_job: None,
             arm_tex: None,
             arm_err: None,
+            arm_status: String::new(),
+            pop_dbg: 0,
+            pop_awake: false,
             popped: vec![],
             palette: Default::default(),
             gis_win: None,
@@ -1167,6 +1177,7 @@ impl App {
                     cur[usize::from(k == "win_y")] = x;
                 }
                 "pops" => self.popped = parse_pops(v),
+                "arm_view" => self.arm_view = v == "1",
                 "owens_new" => self.owens_old = v != "1",
                 "set_ident" => self.last_ident = v.to_string(),
                 "set_opts" => {
@@ -1336,6 +1347,9 @@ impl App {
         }
         if !self.popped.is_empty() {
             t += &format!("pops={}\n", pops_text(&self.popped));
+        }
+        if self.arm_view {
+            t += "arm_view=1\n";
         }
         t += &self.gis.prefs_text();
         t
@@ -3638,7 +3652,13 @@ impl App {
         if !self.arm_view || !self.popped.iter().any(|(p, _)| matches!(p, PaneId::Stereo)) {
             return;
         }
-        let Some((key, file, cube, coord)) = self.arm_key() else { return };
+        let dbg = std::env::var_os("AMS_STUDIO_ARM_DEBUG").is_some();
+        let Some((key, file, cube, coord)) = self.arm_key() else {
+            if dbg {
+                eprintln!("arm_tick: no specimen (nothing selected and nothing active)");
+            }
+            return;
+        };
         let dir = std::env::temp_dir().join("ams-arm-view");
         if std::fs::create_dir_all(&dir).is_err() {
             return;
@@ -3655,9 +3675,13 @@ impl App {
             .ok()
             .zip(mtime)
             .map_or(false, |(pm, fm)| pm >= fm);
+        if dbg {
+            eprintln!("arm_tick: fresh={fresh} job={:?}", self.arm_job.as_ref().map(|(k, _)| k.clone()));
+        }
         if !fresh && self.arm_job.as_ref().map_or(true, |(k, _)| *k != key) {
             match Self::arm_bin() {
                 Some(bin) => {
+                    self.arm_status = "ARM view: rendering the stereonet...".to_string();
                     let _ = std::fs::remove_file(&errf);
                     let tmp = dir.join(format!("arm-{tag}-{safe}.part.png"));
                     let png2 = png.clone();
@@ -3681,28 +3705,34 @@ impl App {
                     });
                 }
                 None => {
-                    self.arm_err = Some("the arm-studio binary was not found (set ARM_STUDIO_BIN)".to_string());
+                    self.arm_status = "ARM view: the arm-studio binary was not found (set ARM_STUDIO_BIN)".to_string();
                     return;
                 }
             }
         }
-        if let Some((_, p)) = &self.arm_job {
-            if p == &png && p.exists() {
-                match image::open(p) {
-                    Ok(img) => {
-                        let rgba = img.to_rgba8();
-                        let col = egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
-                        let id = ctx.load_texture(format!("ams-arm-view-{tag}-{safe}"), col, egui::TextureOptions::LINEAR);
-                        self.arm_tex = Some((id, p.clone()));
-                        self.arm_err = None;
-                    }
-                    Err(e) => self.arm_err = Some(format!("the rendered png could not be read: {e}")),
+        // a picture that is already there is loaded straight away - whether it arrived from a job this frame or was
+        // in the cache from an earlier run; only a missing or stale one waits for its render
+        let loaded_elsewhere = self.arm_tex.as_ref().map_or(false, |(_, q)| *q == png);
+        if png.exists() && !loaded_elsewhere {
+            match image::open(&png) {
+                Ok(img) => {
+                    let rgba = img.to_rgba8();
+                    let col = egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
+                    let id = ctx.load_texture(format!("ams-arm-view-{tag}-{safe}"), col, egui::TextureOptions::LINEAR);
+                    self.arm_tex = Some((id, png.clone()));
+                    self.arm_status = String::new();
                 }
-                self.arm_job = None;
-            } else if errf.exists() {
-                self.arm_err = std::fs::read_to_string(&errf).ok().map(|t| t.trim().to_string());
-                self.arm_job = None;
+                Err(e) => self.arm_status = format!("ARM view: the rendered png could not be read: {e}"),
             }
+            self.arm_job = None;
+            ctx.request_repaint();
+        } else if !png.exists() && errf.exists() {
+            self.arm_status = std::fs::read_to_string(&errf)
+                .ok()
+                .map(|t| format!("ARM view: {}", t.trim().to_string()))
+                .unwrap_or_else(|| "ARM view: the render failed".to_string());
+            self.arm_job = None;
+            ctx.request_repaint();
         }
     }
 
@@ -3718,6 +3748,9 @@ impl App {
         });
         let popped_now: Vec<PaneId> = self.popped.iter().map(|(p, _)| *p).collect();
         self.pop_init.retain(|p, _| popped_now.contains(p));
+        if !self.pop_awake && !popped_now.is_empty() {
+            ctx.request_repaint();
+        }
         self.arm_tick(ctx);
         let list: Vec<(PaneId, Option<[f32; 4]>)> = self.popped.clone();
         let th = self.theme();
@@ -3744,28 +3777,42 @@ impl App {
             ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(("ams-studio-pop", format!("{id:?}"))), builder, |ui, _class| {
                 let rect = ui.available_rect_before_wrap();
                 ui.painter().rect_filled(rect, 0.0, ui.visuals().panel_fill);
-                ui.allocate_rect(rect, Sense::hover());
-                // the ARM view toggle lives in this window only; the docked card keeps no such button
+                if ui.available_size().y > 1.0 || rect.height() > 1.0 {
+                    self.pop_awake = true;
+                }
+                // the ARM view toggle lives in this window only; the docked card keeps no such button. The row gets a
+                // band of its own so the plot slot, which paints into its rect, cannot cover it.
                 let mut arm_tex: Option<egui::TextureHandle> = None;
+                if ui.available_size().y > 1.0 {
+                    self.pop_awake = true;
+                }
+                if std::env::var_os("AMS_STUDIO_ARM_DEBUG").is_some() && id == PaneId::Stereo && self.pop_dbg != 90 {
+                    self.pop_dbg += 1;
+                    eprintln!("popdbg {}: view={} tex={} avail={:?}", self.pop_dbg, self.arm_view, self.arm_tex.as_ref().map(|(_, p)| p.display().to_string()).unwrap_or_else(|| "none".into()), ui.available_size());
+                }
+                const ARM_HEAD: f32 = 26.0;
+                let mut header_on = false;
+                // the row is drawn first, while the cursor still sits at the top of the window: the full-window
+                // allocate below would put anything after it outside the visible area
                 if id == PaneId::Stereo && self.arm_view {
+                    header_on = true;
                     ui.horizontal(|ui| {
                         if ui.add(egui::Button::selectable(true, "ARM view")).on_hover_text("Show the stereonet as ARM Studio draws it (rendered by the arm-studio binary for the selected specimen); click to switch back to the AMS view").clicked() {
                             self.arm_view = false;
                         }
-                        let st = match (&self.arm_err, &self.arm_tex) {
-                            (Some(e), _) => format!("ARM view: {e}"),
-                            (None, None) => "ARM view: rendering the stereonet...".to_string(),
-                            (None, Some(_)) => String::new(),
-                        };
-                        if !st.is_empty() {
-                            ui.label(RichText::new(st).weak().small());
+                        if !self.arm_status.is_empty() {
+                            ui.label(RichText::new(self.arm_status.clone()).weak().small());
                         }
                     });
                     if let Some((tid, _)) = &self.arm_tex {
                         arm_tex = Some(tid.clone());
                     }
                 }
-                let inner = rect.shrink(6.0);
+                ui.allocate_rect(rect, Sense::hover());
+                let mut inner = rect.shrink(6.0);
+                if header_on {
+                    inner.max.y -= ARM_HEAD;
+                }
                 let out = match id {
                     PaneId::Core => {
                         self.cv.rect = inner;
@@ -3778,10 +3825,21 @@ impl App {
                         self.plot_slot(ui, 0, inner, &d, &th)
                     }
                     PaneId::Stereo => {
-                        // the ARM view: the rendered png fills the window instead of the plot slot
-                        let avail = ui.available_size();
+                        // the ARM view: the rendered png fills the window instead of the plot slot. The picture is
+                        // painted straight onto the painter, fitted inside the window, because by now the layout
+                        // cursor is past every widget and a widget would land outside the visible area.
+                        if std::env::var_os("AMS_STUDIO_ARM_DEBUG").is_some() && self.pop_dbg % 30 == 1 {
+                            eprintln!("armbranch: inner={inner:?} tex={}", self.arm_tex.as_ref().map(|(_, q)| q.display().to_string()).unwrap_or_else(|| "none".into()));
+                        }
                         if let Some(tid) = &arm_tex {
-                            ui.add(egui::Image::from_texture(tid).max_size(avail - Vec2::splat(4.0)));
+                            let tsz = Vec2::new(tid.size()[0] as f32, tid.size()[1] as f32);
+                            let area = Rect::from_min_max(inner.min + Vec2::splat(4.0), inner.max - Vec2::splat(4.0));
+                            if tsz.x > 0.0 && tsz.y > 0.0 && area.size().x > 1.0 && area.size().y > 1.0 {
+                                let scale = (area.width() / tsz.x).min(area.height() / tsz.y);
+                                let r = Rect::from_center_size(area.center(), tsz * scale);
+                                let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                                ui.painter().image(tid.id(), r, uv, egui::Color32::WHITE);
+                            }
                         }
                         plots::PlotOut::default()
                     }
