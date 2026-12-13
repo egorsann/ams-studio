@@ -3727,7 +3727,8 @@ impl App {
         // thread's png or .err would then sit on disk with nobody left to pick it up (the status froze on
         // "rendering..." until an unrelated event repainted)
         if self.arm_job.is_some() && !png.exists() && !errf.exists() {
-            ctx.request_repaint();
+            // paced, not per frame: the poll only needs to catch the child's finish within a fraction of a second
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
         // a picture that is already there is loaded straight away - whether it arrived from a job this frame or was
         // in the cache from an earlier run; only a missing or stale one waits for its render
@@ -3750,8 +3751,9 @@ impl App {
                 .ok()
                 .map(|t| format!("ARM view: {}", t.trim().to_string()))
                 .unwrap_or_else(|| "ARM view: the render failed".to_string());
-            self.arm_job = None;
-            ctx.request_repaint();
+            // the job stays recorded on purpose: clearing it made every following frame treat the same specimen as
+            // new, respawn the child, delete this very .err and rewrite it - the status flickered between
+            // "rendering..." and the message forever (v0.5.8). It is cleared when a picture loads or the key changes.
         }
     }
 
