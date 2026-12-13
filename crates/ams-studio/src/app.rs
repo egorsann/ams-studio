@@ -582,6 +582,9 @@ pub struct App {
     arm_err: Option<String>,
     /// what the row above the ARM view says while there is something to say
     arm_status: String,
+    /// the specimen names ARM Studio's search found when the selected cube missed (v0.5.9): drawn as
+    /// clickable chips in the right half so a miss leads to a run that exists instead of dead text
+    arm_names: Vec<String>,
     /// how many pop-out frames the debug print has written (see AMS_STUDIO_ARM_DEBUG)
     pop_dbg: u8,
     /// frames since the last popped-out window appeared; drives the settle repaints above
@@ -956,6 +959,7 @@ impl App {
             arm_tex: None,
             arm_err: None,
             arm_status: String::new(),
+            arm_names: Vec::new(),
             pop_dbg: 0,
             pop_settle: 0,
             pop_awake: false,
@@ -3695,6 +3699,7 @@ impl App {
             match Self::arm_bin() {
                 Some(bin) => {
                     self.arm_status = "ARM view: rendering the stereonet...".to_string();
+                    self.arm_names.clear();
                     let _ = std::fs::remove_file(&errf);
                     let tmp = dir.join(format!("arm-{tag}-{safe}.part.png"));
                     let png2 = png.clone();
@@ -3741,26 +3746,52 @@ impl App {
                     let id = ctx.load_texture(format!("ams-arm-view-{tag}-{safe}"), col, egui::TextureOptions::LINEAR);
                     self.arm_tex = Some((id, png.clone()));
                     self.arm_status = String::new();
+                    self.arm_names.clear();
                 }
                 Err(e) => self.arm_status = format!("ARM view: the rendered png could not be read: {e}"),
             }
             self.arm_job = None;
             ctx.request_repaint();
         } else if !png.exists() && errf.exists() {
-            self.arm_status = std::fs::read_to_string(&errf)
-                .ok()
-                .map(|t| format!("ARM view: {}", t.trim().to_string()))
-                .unwrap_or_else(|| "ARM view: the render failed".to_string());
+            let raw = std::fs::read_to_string(&errf).unwrap_or_default();
+            let (msg, names) = Self::split_arm_names(&raw);
+            self.arm_status = if msg.is_empty() {
+                "ARM view: the render failed".to_string()
+            } else {
+                format!("ARM view: {}", msg.trim_start_matches("stereo png: ").trim())
+            };
+            self.arm_names = names;
             // the job stays recorded on purpose: clearing it made every following frame treat the same specimen as
             // new, respawn the child, delete this very .err and rewrite it - the status flickered between
             // "rendering..." and the message forever (v0.5.8). It is cleared when a picture loads or the key changes.
         }
     }
 
+    /// A chip click: select that specimen (the same path a browser or marker click takes) so the next arm_tick
+    /// renders its net in this half. A name the document does not hold changes nothing.
+    fn arm_chip_click(&mut self, name: &str) {
+        let k = self.doc.as_ref().and_then(|doc| (0..doc.specs.len()).position(|i| &doc.specs[i].name == name));
+        if let Some(k) = k {
+            self.apply_pick(Some(k), None);
+        }
+    }
+
+    /// Splits arm-studio's matching error into the human part and the machine tail (the names that do exist), so
+    /// the status can be shown wrapped while the names become chips. No tail -> nothing to chip.
+    pub(super) fn split_arm_names(raw: &str) -> (String, Vec<String>) {
+        match raw.split_once("\n|ARMNAMES:") {
+            Some((msg, tail)) => (
+                msg.trim().to_string(),
+                tail.split(',').map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect(),
+            ),
+            None => (raw.trim().to_string(), Vec::new()),
+        }
+    }
+
     /// The right half of the stereonet card while the ARM view is on: the rendered png fitted inside it, or whatever
     /// arm_tick has to say until there is one (rendering..., or the matching error verbatim). Painter only - a widget
     /// after a full-window allocate lands outside the visible area.
-    fn paint_arm_half(&self, ui: &mut Ui, rect: Rect) {
+    fn paint_arm_half(&mut self, ui: &mut Ui, rect: Rect) {
         if let Some((tid, _)) = &self.arm_tex {
             let pa = ui.painter_at(rect);
             let tsz = Vec2::new(tid.size()[0] as f32, tid.size()[1] as f32);
@@ -3786,6 +3817,23 @@ impl App {
         pad.max.x = pad.min.x + width;
         let mut child = ui.new_child(UiBuilder::new().max_rect(pad));
         child.add(egui::Label::new(egui::RichText::new(head).size(11.0)).wrap());
+        // the names that do have a run become chips: click one and this half draws *that* specimen's net
+        let names: Vec<String> = self.arm_names.iter().take(24).cloned().collect();
+        let mut y = child.cursor().min.y + 6.0;
+        for chunk in names.chunks(5) {
+            let row = Rect::from_min_size(Pos2::new(pad.min.x, y), Vec2::new(width, 20.0));
+            let mut r = ui.new_child(UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Min)));
+            for n in chunk {
+                if r.add(egui::Button::new(n.clone()).small())
+                    .on_hover_text(format!("{n} has an ARM run: click to select it and draw its stereonet here"))
+                    .clicked()
+                {
+                    self.arm_chip_click(n);
+                    ui.ctx().request_repaint();
+                }
+            }
+            y += 22.0;
+        }
     }
 
     /// The panes that are popped out, each in a native window of its own (movable to another screen). Closing the window and

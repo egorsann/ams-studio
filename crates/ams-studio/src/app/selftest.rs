@@ -542,6 +542,46 @@ pub fn run(out: &Path) -> usize {
         // any of the four signals counts: a running job, a loaded picture, an error or the status line itself
         h.check("the ARM view reacted (job, picture or message)", h.app.arm_job.is_some() || h.app.arm_tex.is_some() || h.app.arm_err.is_some() || !h.app.arm_status.is_empty(), "nothing happened".to_string());
         h.step("dock Stereo again", move |a, _| a.toggle_pane_pop(PaneId::Stereo));
+        // the chip route: a matching error carries its found names as a machine tail; both halves must survive
+        let (msg, names) = App::split_arm_names("stereo png: no file in /x holds a specimen named A23 (3 read)\n|ARMNAMES:B20,B28");
+        h.check(
+            "split_arm_names keeps the human message and lifts the chip list",
+            msg == "stereo png: no file in /x holds a specimen named A23 (3 read)" && names == vec!["B20".to_string(), "B28".to_string()],
+            format!("msg={msg:?} names={names:?}").to_string(),
+        );
+        let (msg2, names2) = App::split_arm_names("plain message");
+        h.check(
+            "split_arm_names without a tail gives an empty chip list",
+            msg2 == "plain message" && names2.is_empty(),
+            format!("msg={msg2:?} names={names2:?}").to_string(),
+        );
+        // the chip's action itself: clicking a found name selects that specimen; an unknown one is inert
+        h.step("arm_chip_click selects the named specimen", |a, _| {
+            // start from a *different* single selection so the click has to move it: apply_pick replaces
+            let name = a.doc.as_ref().and_then(|d| d.specs.first()).map(|sp| sp.name.clone());
+            if let (Some(name), Some(doc)) = (name, &mut a.doc) {
+                doc.selected.iter_mut().for_each(|s| *s = false);
+                if doc.specs.len() > 1 {
+                    doc.selected[1] = true;
+                }
+                a.arm_chip_click(&name);
+            }
+        });
+        h.check(
+            "a chip click leaves exactly one selection, the named specimen",
+            h.app.doc.as_ref().map_or(false, |d| {
+                d.n_selected() == 1 && d.selected.first() == Some(&true)
+            }),
+            format!("selected={}", h.app.doc.as_ref().map_or(0, |d| d.n_selected())).to_string(),
+        );
+        h.step("arm_chip_click on a name the document does not hold is inert", |a, _| {
+            let before = a.doc.as_ref().map_or(0, |d| d.selected.iter().filter(|s| **s).count());
+            a.arm_chip_click("ZZZ_NOT_A_SPECIMEN");
+            let after = a.doc.as_ref().map_or(0, |d| d.selected.iter().filter(|s| **s).count());
+            if before != after {
+                panic!("selection changed on an unknown chip");
+            }
+        });
         h.step("the ARM view toggle turns off", |a, _| a.arm_view = false);
         h.app.gis_on = false;
         h.app.cv.on = false;
