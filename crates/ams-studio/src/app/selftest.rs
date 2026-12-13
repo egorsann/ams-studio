@@ -517,7 +517,9 @@ pub fn run(out: &Path) -> usize {
         h.frames(2, big);
         h.step("the ARM view toggle turns on", |a, _| a.arm_view = true);
         h.frames(8, big);
-        h.check("the ARM view reacted (job, picture or message)", h.app.arm_job.is_some() || h.app.arm_tex.is_some() || h.app.arm_err.is_some(), "nothing happened".to_string());
+        // the render job can finish inside these frames (headless it fails and writes its stderr into the status), so
+        // any of the four signals counts: a running job, a loaded picture, an error or the status line itself
+        h.check("the ARM view reacted (job, picture or message)", h.app.arm_job.is_some() || h.app.arm_tex.is_some() || h.app.arm_err.is_some() || !h.app.arm_status.is_empty(), "nothing happened".to_string());
         h.step("dock Stereo again", move |a, _| a.toggle_pane_pop(PaneId::Stereo));
         h.step("the ARM view toggle turns off", |a, _| a.arm_view = false);
         h.app.gis_on = false;

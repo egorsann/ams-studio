@@ -4220,12 +4220,22 @@ impl App {
         let has_p = is_polar || c0.as_ref().map_or(false, |c| [&c.x, &c.y, &c.hist].iter().any(|a| a.param == 3 || a.param == 4));
         // "log x" and "log y" next to the plot, only for the axes where log means something
         let (log_x, log_y) = c0.as_ref().filter(|_| !is_polar && i >= 1).map_or((false, false), log_ticks);
-        let reserved = if i == 0 { 0.0 } else { 118.0 + if has_p { 34.0 } else { 0.0 } + if log_x { 56.0 } else { 0.0 } + if log_y { 56.0 } else { 0.0 } + if i == 3 { 62.0 + if is_polar { 78.0 } else { 0.0 } } else { 0.0 } };
+        // the "Pop out" checkbox sits at the right of every header, so every reserved budget carries its width
+        let pop_res = 96.0;
+        let reserved = (if i == 0 { 0.0 } else { 118.0 + if has_p { 34.0 } else { 0.0 } + if log_x { 56.0 } else { 0.0 } + if log_y { 56.0 } else { 0.0 } + if i == 3 { 62.0 + if is_polar { 78.0 } else { 0.0 } } else { 0.0 } }) + pop_res;
         child.add_sized([(header.width() - reserved - 34.0).max(40.0), 18.0], egui::Label::new(txt).truncate());
         let mut changed = false;
         let mut p_changed = false;
         let mut cfg_changed = false;
         child.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            // the mouse route into a pop-out: before this every pane left its window with Shift+Ctrl+Space only,
+            // and the ARM view toggle inside that window was unreachable without knowing the shortcut (v0.5.4)
+            if let Some(id) = self.layout_order.get(i).copied().filter(|p| *p != PaneId::Gis) {
+                let mut popped_on = self.popped.iter().any(|(q, _)| *q == id);
+                if ui.checkbox(&mut popped_on, "Pop out").on_hover_text("Give this pane its own window - for the stereonet that window carries the ARM view toggle. Shift+Ctrl+Space over the pane does the same.").changed() {
+                    self.toggle_pane_pop(id);
+                }
+            }
             if let Some(c) = &c0 {
                 let mut sel = c.sel_only;
                 if ui.checkbox(&mut sel, "Selection only").on_hover_text("Show only the sub-specimens that are selected in the specimen list").changed() {
