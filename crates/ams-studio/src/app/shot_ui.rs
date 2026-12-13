@@ -229,7 +229,8 @@ impl App {
                 if core {
                     self.cv_pane(ui, area, &th);
                 } else {
-                    self.plot_slot(ui, slot, area, &d, &th);
+                    let sid = if slot == 0 { crate::app::pane_layout::PaneId::Stereo } else { crate::app::pane_layout::PaneId::Plot(slot) };
+                    self.plot_slot(ui, slot, sid, area, &d, &th);
                 }
             });
             let mut dl = std::mem::take(&mut out.textures_delta);

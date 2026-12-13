@@ -3481,8 +3481,8 @@ impl App {
     }
 
     /// One plot pane (slot 0 the stereonet, 1 to 3 the plots) drawn into `prect`, in the main window or in a window of its own.
-    fn plot_slot(&mut self, ui: &mut Ui, i: usize, prect: Rect, d: &SlotData, th: &Theme) -> plots::PlotOut {
-            let mut body = self.pane_frame(ui, prect, i, &d.names[i], th);
+    fn plot_slot(&mut self, ui: &mut Ui, i: usize, id: PaneId, prect: Rect, d: &SlotData, th: &Theme) -> plots::PlotOut {
+            let mut body = self.pane_frame(ui, prect, i, &d.names[i], th, id);
             // the settings of the three plot panes (the stereonet has none)
             let cfg: Option<PaneCfg> = (i >= 1).then(|| self.cfg(i - 1).clone());
             let is_polar = i == 3 && cfg.as_ref().map_or(false, |c| c.polar);
@@ -3853,7 +3853,7 @@ impl App {
                     }
                     PaneId::Stereo if arm_tex.is_none() => {
                         let d = self.slot_data();
-                        self.plot_slot(ui, 0, inner, &d, &th)
+                        self.plot_slot(ui, 0, PaneId::Stereo, inner, &d, &th)
                     }
                     PaneId::Stereo => {
                         // the ARM view: the rendered png fills the window instead of the plot slot. The picture is
@@ -3876,7 +3876,7 @@ impl App {
                     }
                     PaneId::Plot(k) => {
                         let d = self.slot_data();
-                        self.plot_slot(ui, k, inner, &d, &th)
+                        self.plot_slot(ui, k, PaneId::Plot(k), inner, &d, &th)
                     }
                     PaneId::Gis => plots::PlotOut::default(),
                 };
@@ -4006,7 +4006,8 @@ impl App {
                 self.hover[i] = Default::default();
                 continue;
             };
-            let out = self.plot_slot(ui, i, prect, &slot, th);
+            let sid = if i == 0 { PaneId::Stereo } else { PaneId::Plot(i) };
+            let out = self.plot_slot(ui, i, sid, prect, &slot, th);
             self.hover[i] = out.hover.clone().unwrap_or_default();
             self.apply_toggle(&out.toggle);
             if out.click.is_some() {
@@ -4202,7 +4203,7 @@ impl App {
     }
 
     /// Draws a pane card with its header (collapse arrow, hover text, "Export graphics") and returns the plot rect.
-    fn pane_frame(&mut self, ui: &mut Ui, rect: Rect, i: usize, name: &str, th: &Theme) -> Rect {
+    fn pane_frame(&mut self, ui: &mut Ui, rect: Rect, i: usize, name: &str, th: &Theme, id: PaneId) -> Rect {
         let visuals = ui.visuals().clone();
         ui.painter().rect(rect, 8.0, if th.dark { th.canvas() } else { visuals.extreme_bg_color }, Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color), StrokeKind::Inside);
         let header = Rect::from_min_size(rect.min + Vec2::new(6.0, PANE_TOP), Vec2::new(rect.width() - 12.0, 24.0));
@@ -4230,7 +4231,9 @@ impl App {
         child.with_layout(Layout::right_to_left(Align::Center), |ui| {
             // the mouse route into a pop-out: before this every pane left its window with Shift+Ctrl+Space only,
             // and the ARM view toggle inside that window was unreachable without knowing the shortcut (v0.5.4)
-            if let Some(id) = self.layout_order.get(i).copied().filter(|p| *p != PaneId::Gis) {
+            if id != PaneId::Gis {
+                // the id comes from the caller, not from layout_order[i]: with the core viewer first in the order
+                // every slot pointed at the neighbour (0.5.5 popped the core viewer from the stereonet card)
                 let mut popped_on = self.popped.iter().any(|(q, _)| *q == id);
                 if ui.checkbox(&mut popped_on, "Pop out").on_hover_text("Give this pane its own window - for the stereonet that window carries the ARM view toggle. Shift+Ctrl+Space over the pane does the same.").changed() {
                     self.toggle_pane_pop(id);
