@@ -512,31 +512,26 @@ pub fn run(out: &Path) -> usize {
             h.check(&format!("{id:?} popped by the shortcut"), h.app.popped.iter().any(|(p, _)| *p == id), "not popped".to_string());
             h.step(&format!("dock {id:?} again"), move |a, _| a.toggle_pane_pop(id));
         }
-        // ---- the "Pop out" checkbox of a card pops exactly that card's pane. With the core viewer first in the
-        // order every slot used to point at its neighbour (0.5.5 popped the core viewer from the stereonet card), so
-        // this clicks each header with the pointer and checks what actually opened, then docks it again.
+        // ---- the ARM view toggle of the stereonet card header (v0.5.7, where the Pop out checkbox used to sit) is
+        // a toggle and pops nothing: click it with the real pointer twice and check arm_view follows it both ways
         {
-            let ord = h.app.layout_order.clone();
-            h.app.cv.on = true;
-            h.app.layout_order = vec![PaneId::Core, PaneId::Stereo, PaneId::Plot(1), PaneId::Plot(2), PaneId::Plot(3)];
-            for want in [PaneId::Stereo, PaneId::Plot(1), PaneId::Plot(2), PaneId::Plot(3)] {
-                h.frames(3, big);
-                let rect = match h.app.pane_rects.iter().find(|(p, _)| *p == want).map(|(_, r)| *r) {
-                    Some(r) => r,
-                    None => continue,
-                };
-                // the checkbox sits at the right end of the header band
-                let pos = egui::pos2(rect.max.x - 34.0, rect.min.y + super::PANE_TOP + 12.0);
+            h.frames(3, big);
+            let rect = match h.app.pane_rects.iter().find(|(p, _)| *p == PaneId::Stereo).map(|(_, r)| *r) {
+                Some(r) => r,
+                None => panic!("no stereonet card to click"),
+            };
+            // the toggle sits at the right end of the header band
+            let pos = egui::pos2(rect.max.x - 34.0, rect.min.y + super::PANE_TOP + 12.0);
+            let before = h.app.arm_view;
+            for k in 0..2usize {
                 h.queue.push_back(vec![egui::Event::PointerMoved(pos)]);
                 h.frames(2, big);
                 h.queue.push_back(vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::default() }]);
                 h.queue.push_back(vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::default() }]);
                 h.frames(2, big);
-                let got: Vec<PaneId> = h.app.popped.iter().map(|(p, _)| *p).collect();
-                h.check(&format!("the Pop out checkbox of {want:?} pops exactly it"), got.contains(&want) && !got.contains(&PaneId::Core), format!("it popped {got:?}"));
-                h.step(&format!("dock {want:?} again"), move |a, _| a.toggle_pane_pop(want));
+                let want = if k == 0 { !before } else { before };
+                h.check(&format!("the ARM view header toggle flips (click {})", k + 1), h.app.arm_view == want && !h.app.popped.iter().any(|(p, _)| *p == PaneId::Core), format!("arm_view={} popped={:?}", h.app.arm_view, h.app.popped.iter().map(|(p, _)| *p).collect::<Vec<_>>()).to_string());
             }
-            h.app.layout_order = ord;
         }
         // the ARM view toggle of that window reacts to the selection (the render itself is a child process)
         h.step("pop out Stereo for the ARM view", move |a, _| a.toggle_pane_pop(PaneId::Stereo));

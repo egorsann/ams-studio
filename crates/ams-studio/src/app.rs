@@ -3481,8 +3481,8 @@ impl App {
     }
 
     /// One plot pane (slot 0 the stereonet, 1 to 3 the plots) drawn into `prect`, in the main window or in a window of its own.
-    fn plot_slot(&mut self, ui: &mut Ui, i: usize, id: PaneId, prect: Rect, d: &SlotData, th: &Theme) -> plots::PlotOut {
-            let mut body = self.pane_frame(ui, prect, i, &d.names[i], th, id);
+    fn plot_slot(&mut self, ui: &mut Ui, i: usize, prect: Rect, d: &SlotData, th: &Theme) -> plots::PlotOut {
+            let mut body = self.pane_frame(ui, prect, i, &d.names[i], th);
             // the settings of the three plot panes (the stereonet has none)
             let cfg: Option<PaneCfg> = (i >= 1).then(|| self.cfg(i - 1).clone());
             let is_polar = i == 3 && cfg.as_ref().map_or(false, |c| c.polar);
@@ -3504,13 +3504,23 @@ impl App {
             }
             let out = match i {
                 0 => {
+                    // with the ARM view on the card shows two nets: this one at the left and ARM Studio's render
+                    // at the right (or whatever arm_tick has to say until the picture is there)
+                    let mut net_body = body;
+                    if self.arm_view {
+                        net_body = Rect::from_min_max(body.min, Pos2::new(body.min.x + body.width() / 2.0 - 3.0, body.max.y));
+                    }
                     let sw = swir5_on.then(|| self.swir5_info(&cpts));
                     let o = StereoOpts { show: self.show_k, size: self.marker, data: self.st_data, caption: self.st_caption, legend: self.st_legend, connect: self.st_connect, foliation: self.st_mf, planes: self.plane_draws(), k1_class: if self.st_k1c { self.k1cls.as_ref().map(|c| c.class.clone()) } else { None }, swir5: sw };
-                    let out = plots::stereonet(ui, body, &cpts, &o, th, d.cs_label, &mut self.st_view);
+                    let out = plots::stereonet(ui, net_body, &cpts, &o, th, d.cs_label, &mut self.st_view);
                     if let Some(gs) = &d.overlay_gs {
-                        let (c, r) = plots::net_geometry(body, &self.st_view);
-                        let pa = ui.painter_at(body);
+                        let (c, r) = plots::net_geometry(net_body, &self.st_view);
+                        let pa = ui.painter_at(net_body);
                         analysis_ui::draw_stereo_overlay(&pa, c, r, gs, &self.st_overlay, self.show_k, self.k_colors);
+                    }
+                    if self.arm_view {
+                        let right = Rect::from_min_max(Pos2::new(body.min.x + body.width() / 2.0 + 3.0, body.min.y), body.max);
+                        self.paint_arm_half(ui, right);
                     }
                     out
                 }
@@ -3652,7 +3662,7 @@ impl App {
     /// cache when it is missing or older than the data file, and load the result as a texture. Called once per frame
     /// from `pane_popouts`, so a missing picture never blocks the window.
     fn arm_tick(&mut self, ctx: &egui::Context) {
-        if !self.arm_view || !self.popped.iter().any(|(p, _)| matches!(p, PaneId::Stereo)) {
+        if !self.arm_view {
             return;
         }
         let dbg = std::env::var_os("AMS_STUDIO_ARM_DEBUG").is_some();
@@ -3713,6 +3723,12 @@ impl App {
                 }
             }
         }
+        // while a render is in flight keep waking the app: once the last frame is drawn it goes idle, and the
+        // thread's png or .err would then sit on disk with nobody left to pick it up (the status froze on
+        // "rendering..." until an unrelated event repainted)
+        if self.arm_job.is_some() && !png.exists() && !errf.exists() {
+            ctx.request_repaint();
+        }
         // a picture that is already there is loaded straight away - whether it arrived from a job this frame or was
         // in the cache from an earlier run; only a missing or stale one waits for its render
         let loaded_elsewhere = self.arm_tex.as_ref().map_or(false, |(_, q)| *q == png);
@@ -3737,6 +3753,37 @@ impl App {
             self.arm_job = None;
             ctx.request_repaint();
         }
+    }
+
+    /// The right half of the stereonet card while the ARM view is on: the rendered png fitted inside it, or whatever
+    /// arm_tick has to say until there is one (rendering..., or the matching error verbatim). Painter only - a widget
+    /// after a full-window allocate lands outside the visible area.
+    fn paint_arm_half(&self, ui: &mut Ui, rect: Rect) {
+        if let Some((tid, _)) = &self.arm_tex {
+            let pa = ui.painter_at(rect);
+            let tsz = Vec2::new(tid.size()[0] as f32, tid.size()[1] as f32);
+            let area = rect.shrink(6.0);
+            if tsz.x > 0.0 && tsz.y > 0.0 && area.width() > 1.0 && area.height() > 1.0 {
+                let scale = (area.width() / tsz.x).min(area.height() / tsz.y);
+                let r = Rect::from_center_size(area.center(), tsz * scale);
+                let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                pa.image(tid.id(), r, uv, egui::Color32::WHITE);
+            }
+        }
+        let head = if self.arm_tex.is_some() {
+            "ARM view".to_string()
+        } else if self.arm_status.is_empty() {
+            "ARM view: rendering...".to_string()
+        } else {
+            format!("ARM view: {}", self.arm_status.trim_start_matches("ARM view: ").trim())
+        };
+        // wrap the message by words so a long path stays readable inside the half card instead of running off it
+        let width = (rect.width() - 12.0).max(40.0);
+        let mut pad = rect;
+        pad.min += Vec2::new(6.0, 4.0);
+        pad.max.x = pad.min.x + width;
+        let mut child = ui.new_child(UiBuilder::new().max_rect(pad));
+        child.add(egui::Label::new(egui::RichText::new(head).size(11.0)).wrap());
     }
 
     /// The panes that are popped out, each in a native window of its own (movable to another screen). Closing the window and
@@ -3796,7 +3843,6 @@ impl App {
                 }
                 // the ARM view toggle lives in this window only; the docked card keeps no such button. The row gets a
                 // band of its own so the plot slot, which paints into its rect, cannot cover it.
-                let mut arm_tex: Option<egui::TextureHandle> = None;
                 if ui.available_size().y > 1.0 {
                     self.pop_awake = true;
                 }
@@ -3832,11 +3878,6 @@ impl App {
                             ui.label(RichText::new(self.arm_status.clone()).weak().small());
                         }
                     });
-                    if self.arm_view {
-                        if let Some((tid, _)) = &self.arm_tex {
-                            arm_tex = Some(tid.clone());
-                        }
-                    }
                 }
                 ui.allocate_rect(rect, Sense::hover());
                 let mut inner = rect.shrink(6.0);
@@ -3851,32 +3892,14 @@ impl App {
                         toggled = o.toggle.clone();
                         o
                     }
-                    PaneId::Stereo if arm_tex.is_none() => {
-                        let d = self.slot_data();
-                        self.plot_slot(ui, 0, PaneId::Stereo, inner, &d, &th)
-                    }
                     PaneId::Stereo => {
-                        // the ARM view: the rendered png fills the window instead of the plot slot. The picture is
-                        // painted straight onto the painter, fitted inside the window, because by now the layout
-                        // cursor is past every widget and a widget would land outside the visible area.
-                        if std::env::var_os("AMS_STUDIO_ARM_DEBUG").is_some() && self.pop_dbg % 30 == 1 {
-                            eprintln!("armbranch: inner={inner:?} tex={}", self.arm_tex.as_ref().map(|(_, q)| q.display().to_string()).unwrap_or_else(|| "none".into()));
-                        }
-                        if let Some(tid) = &arm_tex {
-                            let tsz = Vec2::new(tid.size()[0] as f32, tid.size()[1] as f32);
-                            let area = Rect::from_min_max(inner.min + Vec2::splat(4.0), inner.max - Vec2::splat(4.0));
-                            if tsz.x > 0.0 && tsz.y > 0.0 && area.size().x > 1.0 && area.size().y > 1.0 {
-                                let scale = (area.width() / tsz.x).min(area.height() / tsz.y);
-                                let r = Rect::from_center_size(area.center(), tsz * scale);
-                                let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-                                ui.painter().image(tid.id(), r, uv, egui::Color32::WHITE);
-                            }
-                        }
-                        plots::PlotOut::default()
+                        // the card splits itself (plot_slot) when the ARM view is on; nothing special here any more
+                        let d = self.slot_data();
+                        self.plot_slot(ui, 0, inner, &d, &th)
                     }
                     PaneId::Plot(k) => {
                         let d = self.slot_data();
-                        self.plot_slot(ui, k, PaneId::Plot(k), inner, &d, &th)
+                        self.plot_slot(ui, k, inner, &d, &th)
                     }
                     PaneId::Gis => plots::PlotOut::default(),
                 };
@@ -4006,8 +4029,7 @@ impl App {
                 self.hover[i] = Default::default();
                 continue;
             };
-            let sid = if i == 0 { PaneId::Stereo } else { PaneId::Plot(i) };
-            let out = self.plot_slot(ui, i, sid, prect, &slot, th);
+            let out = self.plot_slot(ui, i, prect, &slot, th);
             self.hover[i] = out.hover.clone().unwrap_or_default();
             self.apply_toggle(&out.toggle);
             if out.click.is_some() {
@@ -4203,7 +4225,7 @@ impl App {
     }
 
     /// Draws a pane card with its header (collapse arrow, hover text, "Export graphics") and returns the plot rect.
-    fn pane_frame(&mut self, ui: &mut Ui, rect: Rect, i: usize, name: &str, th: &Theme, id: PaneId) -> Rect {
+    fn pane_frame(&mut self, ui: &mut Ui, rect: Rect, i: usize, name: &str, th: &Theme) -> Rect {
         let visuals = ui.visuals().clone();
         ui.painter().rect(rect, 8.0, if th.dark { th.canvas() } else { visuals.extreme_bg_color }, Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color), StrokeKind::Inside);
         let header = Rect::from_min_size(rect.min + Vec2::new(6.0, PANE_TOP), Vec2::new(rect.width() - 12.0, 24.0));
@@ -4221,22 +4243,23 @@ impl App {
         let has_p = is_polar || c0.as_ref().map_or(false, |c| [&c.x, &c.y, &c.hist].iter().any(|a| a.param == 3 || a.param == 4));
         // "log x" and "log y" next to the plot, only for the axes where log means something
         let (log_x, log_y) = c0.as_ref().filter(|_| !is_polar && i >= 1).map_or((false, false), log_ticks);
-        // the "Pop out" checkbox sits at the right of every header, so every reserved budget carries its width
-        let pop_res = 96.0;
-        let reserved = (if i == 0 { 0.0 } else { 118.0 + if has_p { 34.0 } else { 0.0 } + if log_x { 56.0 } else { 0.0 } + if log_y { 56.0 } else { 0.0 } + if i == 3 { 62.0 + if is_polar { 78.0 } else { 0.0 } } else { 0.0 } }) + pop_res;
+        // the ARM view toggle sits at the right of the stereonet header, so that one budget carries its width
+        let arm_res = if i == 0 { 96.0 } else { 0.0 };
+        let reserved = (if i == 0 { 0.0 } else { 118.0 + if has_p { 34.0 } else { 0.0 } + if log_x { 56.0 } else { 0.0 } + if log_y { 56.0 } else { 0.0 } + if i == 3 { 62.0 + if is_polar { 78.0 } else { 0.0 } } else { 0.0 } }) + arm_res;
         child.add_sized([(header.width() - reserved - 34.0).max(40.0), 18.0], egui::Label::new(txt).truncate());
         let mut changed = false;
         let mut p_changed = false;
         let mut cfg_changed = false;
         child.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            // the mouse route into a pop-out: before this every pane left its window with Shift+Ctrl+Space only,
-            // and the ARM view toggle inside that window was unreachable without knowing the shortcut (v0.5.4)
-            if id != PaneId::Gis {
-                // the id comes from the caller, not from layout_order[i]: with the core viewer first in the order
-                // every slot pointed at the neighbour (0.5.5 popped the core viewer from the stereonet card)
-                let mut popped_on = self.popped.iter().any(|(q, _)| *q == id);
-                if ui.checkbox(&mut popped_on, "Pop out").on_hover_text("Give this pane its own window - for the stereonet that window carries the ARM view toggle. Shift+Ctrl+Space over the pane does the same.").changed() {
-                    self.toggle_pane_pop(id);
+            // the ARM view toggle of the stereonet card, at the right of its header (v0.5.7 put it where the
+            // Pop out checkbox was; popping a pane out stays on Shift+Ctrl+Space and on the window itself)
+            if i == 0 {
+                let on = self.arm_view;
+                if ui.add(egui::Button::selectable(on, "ARM view")).on_hover_text("Show the stereonet ARM Studio draws next to this one: the selected specimen is rendered by the arm-studio binary into the right half of this card and of any popped-out window. Click to go back to the AMS net alone.").clicked() {
+                    self.arm_view = !on;
+                    if !self.arm_view {
+                        self.arm_tex = None;
+                    }
                 }
             }
             if let Some(c) = &c0 {
