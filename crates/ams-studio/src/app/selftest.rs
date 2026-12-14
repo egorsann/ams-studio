@@ -533,55 +533,78 @@ pub fn run(out: &Path) -> usize {
                 h.check(&format!("the ARM view header toggle flips (click {})", k + 1), h.app.arm_view == want && !h.app.popped.iter().any(|(p, _)| *p == PaneId::Core), format!("arm_view={} popped={:?}", h.app.arm_view, h.app.popped.iter().map(|(p, _)| *p).collect::<Vec<_>>()).to_string());
             }
         }
-        // the ARM view toggle of that window reacts to the selection (the render itself is a child process)
-        h.step("pop out Stereo for the ARM view", move |a, _| a.toggle_pane_pop(PaneId::Stereo));
+        // ---- native multi-specimen AIRM view (replaces external PNG subprocess): write a companion .jr6 next to
+        // demo.ams, pop out Stereo, turn on arm_view, and verify all AIRM specimens load + two-way synced selection
+        let jr6_path = root.join("single").join("demo_airm.jr6");
+        {
+            let names: Vec<String> = h.app.doc.as_ref().map_or_default(|d| d.specs.iter().take(3).map(|s| s.name.clone()).collect());
+            let mut txt = String::new();
+            for (k, nm) in names.iter().chain(std::iter::once(&"AIRM_ONLY".to_string())).enumerate() {
+                let scale = 2.0 + 0.2 * k as f64;
+                for pos in 1..=6u32 {
+                    let hdir = ams_core::airm::position_dir(pos).unwrap();
+                    let v = [hdir[0] * scale, hdir[1] * 1.4, hdir[2] * 0.9];
+                    txt.push_str(&format!("{nm} U{pos} {:.4} {:.4} {:.4} 0 0 0\n", v[0], v[1], v[2]));
+                }
+            }
+            let _ = std::fs::write(&jr6_path, txt);
+        }
+        h.step("pop out Stereo for the ARM view", move |a, _| {
+            a.arm.clear_loaded();
+            a.toggle_pane_pop(PaneId::Stereo);
+        });
         h.frames(2, big);
         h.step("the ARM view toggle turns on", |a, _| a.arm_view = true);
-        h.frames(8, big);
-        // the render job can finish inside these frames (headless it fails and writes its stderr into the status), so
-        // any of the four signals counts: a running job, a loaded picture, an error or the status line itself
-        h.check("the ARM view reacted (job, picture or message)", h.app.arm_job.is_some() || h.app.arm_tex.is_some() || h.app.arm_err.is_some() || !h.app.arm_status.is_empty(), "nothing happened".to_string());
-        h.step("dock Stereo again", move |a, _| a.toggle_pane_pop(PaneId::Stereo));
-        // the chip route: a matching error carries its found names as a machine tail; both halves must survive
-        let (msg, names) = App::split_arm_names("stereo png: no file in /x holds a specimen named A23 (3 read)\n|ARMNAMES:B20,B28");
+        h.frames(4, big);
         h.check(
-            "split_arm_names keeps the human message and lifts the chip list",
-            msg == "stereo png: no file in /x holds a specimen named A23 (3 read)" && names == vec!["B20".to_string(), "B28".to_string()],
-            format!("msg={msg:?} names={names:?}").to_string(),
+            "the native ARM view loaded all AIRM specimens at once",
+            h.app.arm.n_tensors() == 4,
+            format!("n_tensors={}", h.app.arm.n_tensors()),
         );
-        let (msg2, names2) = App::split_arm_names("plain message");
-        h.check(
-            "split_arm_names without a tail gives an empty chip list",
-            msg2 == "plain message" && names2.is_empty(),
-            format!("msg={msg2:?} names={names2:?}").to_string(),
-        );
-        // the chip's action itself: clicking a found name selects that specimen; an unknown one is inert
-        h.step("arm_chip_click selects the named specimen", |a, _| {
-            // start from a *different* single selection so the click has to move it: apply_pick replaces
-            let name = a.doc.as_ref().and_then(|d| d.specs.first()).map(|sp| sp.name.clone());
-            if let (Some(name), Some(doc)) = (name, &mut a.doc) {
-                doc.selected.iter_mut().for_each(|s| *s = false);
-                if doc.specs.len() > 1 {
-                    doc.selected[1] = true;
-                }
-                a.arm_chip_click(&name);
-            }
+        // AMS -> ARM sync: selecting specimen 0 in Doc highlights AIRM 0
+        h.step("AMS selection highlights matching AIRM specimen", |a, _| {
+            a.apply_pick(Some(0), None);
         });
+        h.frames(2, big);
         h.check(
-            "a chip click leaves exactly one selection, the named specimen",
-            h.app.doc.as_ref().map_or(false, |d| {
-                d.n_selected() == 1 && d.selected.first() == Some(&true)
-            }),
-            format!("selected={}", h.app.doc.as_ref().map_or(0, |d| d.n_selected())).to_string(),
+            "AIRM specimen 0 reflects AMS selection",
+            h.app.arm.is_selected(0, h.app.doc.as_ref()) && !h.app.arm.is_selected(1, h.app.doc.as_ref()),
+            "AIRM selection did not track Doc".to_string(),
         );
-        h.step("arm_chip_click on a name the document does not hold is inert", |a, _| {
-            let before = a.doc.as_ref().map_or(0, |d| d.selected.iter().filter(|s| **s).count());
-            a.arm_chip_click("ZZZ_NOT_A_SPECIMEN");
-            let after = a.doc.as_ref().map_or(0, |d| d.selected.iter().filter(|s| **s).count());
-            if before != after {
-                panic!("selection changed on an unknown chip");
-            }
+        // ARM -> AMS sync: clicking AIRM 1 updates Doc.selected[1]
+        h.step("ARM click selects matching AMS specimen", |a, _| {
+            let out = a.arm.resolve_plot_out(
+                crate::plots::PlotOut { click: Some(1), ..Default::default() },
+                a.doc.as_ref(),
+            );
+            a.apply_pick(out.click, out.band);
         });
+        h.frames(2, big);
+        h.check(
+            "Doc selection reflects AIRM click",
+            h.app.doc.as_ref().map_or(false, |d| d.n_selected() == 1 && d.selected.get(1) == Some(&true)),
+            format!("selected={:?}", h.app.doc.as_ref().map(|d| &d.selected)),
+        );
+        // Band selecting matched + AIRM-only keeps both synced
+        h.step("ARM band syncs matched specimens and AIRM-only highlight", |a, _| {
+            let out = a.arm.resolve_plot_out(
+                crate::plots::PlotOut { band: Some(vec![0, 2, 3]), ..Default::default() },
+                a.doc.as_ref(),
+            );
+            a.apply_pick(out.click, out.band);
+        });
+        h.frames(2, big);
+        h.check(
+            "band selection synced both Doc and AIRM-only specimens",
+            h.app.doc.as_ref().map_or(false, |d| d.selected.get(0) == Some(&true) && d.selected.get(2) == Some(&true) && d.n_selected() == 2)
+                && h.app.arm.is_selected(3, h.app.doc.as_ref()),
+            format!("doc={:?} arm_only={:?}", h.app.doc.as_ref().map(|d| &d.selected), h.app.arm.arm_only_picked),
+        );
+        h.step("dock Stereo again", move |a, _| {
+            a.esc_selection_then_zoom();
+            a.toggle_pane_pop(PaneId::Stereo);
+        });
+        let _ = std::fs::remove_file(&jr6_path);
         h.step("the ARM view toggle turns off", |a, _| a.arm_view = false);
         h.app.gis_on = false;
         h.app.cv.on = false;

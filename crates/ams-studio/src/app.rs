@@ -8,6 +8,7 @@ use crate::plots::{self, AxisCfg, ColorCfg, NetView, Pt, ScatterSpec, StereoOpts
 use crate::plots::GroupBy;
 use ams_core::params::{param_class, param_sd, param_values_vol, N_PARAMS, PARAM_LABELS};
 mod analysis_ui;
+mod arm_ui;
 mod dialogs_ui;
 mod core_links;
 mod core_pane;
@@ -574,17 +575,9 @@ pub struct App {
     /// The GIS viewer lives in a window of its own (that can be moved to another screen) instead of in the panes, and
     /// where that window was last: x, y, width, height.
     gis_popped: bool,
-    /// the "ARM view" toggle of the popped-out stereonet window; only that window carries it
+    /// the "ARM view" toggle of the stereonet card (docked and popped out)
     arm_view: bool,
-    /// the render currently asked for (key, expected png) and what came of earlier ones
-    arm_job: Option<(String, std::path::PathBuf)>,
-    arm_tex: Option<(egui::TextureHandle, std::path::PathBuf)>,
-    arm_err: Option<String>,
-    /// what the row above the ARM view says while there is something to say
-    arm_status: String,
-    /// the specimen names ARM Studio's search found when the selected cube missed (v0.5.9): drawn as
-    /// clickable chips in the right half so a miss leads to a run that exists instead of dead text
-    arm_names: Vec<String>,
+    arm: arm_ui::ArmState,
     /// how many pop-out frames the debug print has written (see AMS_STUDIO_ARM_DEBUG)
     pop_dbg: u8,
     /// frames since the last popped-out window appeared; drives the settle repaints above
@@ -955,11 +948,7 @@ impl App {
             gis_on: false,
             gis_popped: false,
             arm_view: false,
-            arm_job: None,
-            arm_tex: None,
-            arm_err: None,
-            arm_status: String::new(),
-            arm_names: Vec::new(),
+            arm: arm_ui::ArmState::default(),
             pop_dbg: 0,
             pop_settle: 0,
             pop_awake: false,
@@ -2133,12 +2122,15 @@ impl App {
     /// specimens picked in a plot, the core viewer or the map). True when there was something to clear.
     fn esc_clear_selection(&mut self) -> bool {
         let files = !self.tree_sel.is_empty();
-        let specs = self.doc.as_ref().map_or(false, |d| d.n_selected() > 0);
+        let arm_only = !self.arm.arm_only_picked.is_empty();
+        let specs = self.doc.as_ref().map_or(false, |d| d.n_selected() > 0) || arm_only;
         let clear_files = |s: &mut App| s.tree_sel.clear();
         let clear_specs = |s: &mut App| {
             if let Some(d) = &mut s.doc {
                 d.selected.iter_mut().for_each(|a| *a = false);
             }
+            s.arm.arm_only_picked.clear();
+            s.arm.keep_arm_only = false;
         };
         self.last_band = false;
         match self.last_focus {
@@ -2154,8 +2146,9 @@ impl App {
 
     /// Esc with nothing open: in every pane the selection goes first; the next Esc takes the zoom back.
     pub(super) fn esc_selection_then_zoom(&mut self) {
-        if !self.esc_clear_selection() && (self.st_view.is_zoomed() || self.views.iter().any(|v| v.is_zoomed()) || self.cv.view.is_zoomed()) {
+        if !self.esc_clear_selection() && (self.st_view.is_zoomed() || self.arm.st_view.is_zoomed() || self.views.iter().any(|v| v.is_zoomed()) || self.cv.view.is_zoomed()) {
             self.st_view.reset();
+            self.arm.st_view.reset();
             self.views.iter_mut().for_each(|v| v.reset());
             self.cv.view.reset();
         }
@@ -3508,23 +3501,39 @@ impl App {
             }
             let out = match i {
                 0 => {
-                    // with the ARM view on the card shows two nets: this one at the left and ARM Studio's render
-                    // at the right (or whatever arm_tick has to say until the picture is there)
+                    // with the ARM view on, the card shows two nets: AMS on the left and ARM Studio on the right
                     let mut net_body = body;
+                    let mid = (body.min.x + body.max.x) * 0.5;
                     if self.arm_view {
-                        net_body = Rect::from_min_max(body.min, Pos2::new(body.min.x + body.width() / 2.0 - 3.0, body.max.y));
+                        net_body = Rect::from_min_max(body.min, Pos2::new(mid - 4.0, body.max.y));
                     }
                     let sw = swir5_on.then(|| self.swir5_info(&cpts));
                     let o = StereoOpts { show: self.show_k, size: self.marker, data: self.st_data, caption: self.st_caption, legend: self.st_legend, connect: self.st_connect, foliation: self.st_mf, planes: self.plane_draws(), k1_class: if self.st_k1c { self.k1cls.as_ref().map(|c| c.class.clone()) } else { None }, swir5: sw };
-                    let out = plots::stereonet(ui, net_body, &cpts, &o, th, d.cs_label, &mut self.st_view);
+                    let mut out = plots::stereonet(ui, net_body, &cpts, &o, th, d.cs_label, &mut self.st_view);
                     if let Some(gs) = &d.overlay_gs {
                         let (c, r) = plots::net_geometry(net_body, &self.st_view);
                         let pa = ui.painter_at(net_body);
                         analysis_ui::draw_stereo_overlay(&pa, c, r, gs, &self.st_overlay, self.show_k, self.k_colors);
                     }
                     if self.arm_view {
-                        let right = Rect::from_min_max(Pos2::new(body.min.x + body.width() / 2.0 + 3.0, body.min.y), body.max);
-                        self.paint_arm_half(ui, right);
+                        ui.painter().line_segment(
+                            [Pos2::new(mid, body.min.y + 4.0), Pos2::new(mid, body.max.y - 4.0)],
+                            Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
+                        );
+                        let right = Rect::from_min_max(Pos2::new(mid + 4.0, body.min.y), body.max);
+                        let arm_out = self.paint_arm_half(ui, right, d, th);
+                        if arm_out.hover.is_some() {
+                            out.hover = arm_out.hover;
+                        }
+                        if arm_out.click.is_some() {
+                            out.click = arm_out.click;
+                        }
+                        if arm_out.toggle.is_some() {
+                            out.toggle = arm_out.toggle;
+                        }
+                        if arm_out.band.is_some() {
+                            out.band = arm_out.band;
+                        }
                     }
                     out
                 }
@@ -3631,211 +3640,6 @@ impl App {
         }
     }
 
-    /// Where the ARM Studio binary lives, for the pop-out's ARM view: an environment override first, then PATH, then
-    /// the usual install place.
-    fn arm_bin() -> Option<std::path::PathBuf> {
-        if let Some(p) = std::env::var_os("ARM_STUDIO_BIN") {
-            let p = std::path::PathBuf::from(p);
-            if p.exists() {
-                return Some(p);
-            }
-        }
-        let exe = if cfg!(windows) { "arm-studio.exe" } else { "arm-studio" };
-        if let Some(paths) = std::env::var_os("PATH") {
-            for d in std::env::split_paths(&paths) {
-                let p = d.join(exe);
-                if p.exists() {
-                    return Some(p);
-                }
-            }
-        }
-        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
-        let p = std::path::PathBuf::from(home).join(".local/bin/arm-studio");
-        p.exists().then_some(p)
-    }
-
-    /// The specimen the ARM view would show: the first selected one, or the first active one when nothing is selected.
-    fn arm_key(&self) -> Option<(String, std::path::PathBuf, String, &'static str)> {
-        let d = self.doc.as_ref()?;
-        let i = (0..d.specs.len()).find(|&i| d.selected[i]).or_else(|| (0..d.specs.len()).find(|&i| d.active[i]))?;
-        let coord = if matches!(self.coord, CoordSys::Geographic) { "geo" } else { "spec" };
-        Some((format!("{}|{}|{}", d.path.display(), d.specs[i].name, coord), d.path.clone(), d.specs[i].name.clone(), coord))
-    }
-
-    /// One pass of the ARM view: ask the arm-studio binary to render the stereonet of the selected specimen into the
-    /// cache when it is missing or older than the data file, and load the result as a texture. Called once per frame
-    /// from `pane_popouts`, so a missing picture never blocks the window.
-    fn arm_tick(&mut self, ctx: &egui::Context) {
-        if !self.arm_view {
-            return;
-        }
-        let dbg = std::env::var_os("AMS_STUDIO_ARM_DEBUG").is_some();
-        let Some((key, file, cube, coord)) = self.arm_key() else {
-            if dbg {
-                eprintln!("arm_tick: no specimen (nothing selected and nothing active)");
-            }
-            return;
-        };
-        let dir = std::env::temp_dir().join("ams-arm-view");
-        if std::fs::create_dir_all(&dir).is_err() {
-            return;
-        }
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        std::hash::Hash::hash(&key, &mut h);
-        let tag = format!("{:016x}", std::hash::Hasher::finish(&mut h));
-        let safe: String = cube.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '.' { c } else { '_' }).collect();
-        let png = dir.join(format!("arm-{tag}-{safe}.png"));
-        let errf = dir.join(format!("arm-{tag}-{safe}.err"));
-        let mtime = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
-        let fresh = std::fs::metadata(&png)
-            .and_then(|m| m.modified())
-            .ok()
-            .zip(mtime)
-            .map_or(false, |(pm, fm)| pm >= fm);
-        if dbg {
-            eprintln!("arm_tick: fresh={fresh} job={:?}", self.arm_job.as_ref().map(|(k, _)| k.clone()));
-        }
-        if !fresh && self.arm_job.as_ref().map_or(true, |(k, _)| *k != key) {
-            match Self::arm_bin() {
-                Some(bin) => {
-                    self.arm_status = "ARM view: rendering the stereonet...".to_string();
-                    self.arm_names.clear();
-                    let _ = std::fs::remove_file(&errf);
-                    let tmp = dir.join(format!("arm-{tag}-{safe}.part.png"));
-                    let png2 = png.clone();
-                    let errf2 = errf.clone();
-                    self.arm_job = Some((key.clone(), png2.clone()));
-                    std::thread::spawn(move || {
-                        let out = std::process::Command::new(bin)
-                            .args(["--stereo-png", &tmp.to_string_lossy(), &file.to_string_lossy(), &cube, "--coord", coord])
-                            .output();
-                        match out {
-                            Ok(o) if o.status.success() => {
-                                let _ = std::fs::rename(&tmp, &png2);
-                            }
-                            Ok(o) => {
-                                let _ = std::fs::write(&errf2, String::from_utf8_lossy(&o.stderr).trim().to_string());
-                            }
-                            Err(e) => {
-                                let _ = std::fs::write(&errf2, e.to_string());
-                            }
-                        };
-                    });
-                }
-                None => {
-                    self.arm_status = "ARM view: the arm-studio binary was not found (set ARM_STUDIO_BIN)".to_string();
-                    return;
-                }
-            }
-        }
-        // while a render is in flight keep waking the app: once the last frame is drawn it goes idle, and the
-        // thread's png or .err would then sit on disk with nobody left to pick it up (the status froze on
-        // "rendering..." until an unrelated event repainted)
-        if self.arm_job.is_some() && !png.exists() && !errf.exists() {
-            // paced, not per frame: the poll only needs to catch the child's finish within a fraction of a second
-            ctx.request_repaint_after(std::time::Duration::from_millis(60));
-        }
-        // a picture that is already there is loaded straight away - whether it arrived from a job this frame or was
-        // in the cache from an earlier run; only a missing or stale one waits for its render
-        let loaded_elsewhere = self.arm_tex.as_ref().map_or(false, |(_, q)| *q == png);
-        if png.exists() && !loaded_elsewhere {
-            match image::open(&png) {
-                Ok(img) => {
-                    let rgba = img.to_rgba8();
-                    let col = egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
-                    let id = ctx.load_texture(format!("ams-arm-view-{tag}-{safe}"), col, egui::TextureOptions::LINEAR);
-                    self.arm_tex = Some((id, png.clone()));
-                    self.arm_status = String::new();
-                    self.arm_names.clear();
-                }
-                Err(e) => self.arm_status = format!("ARM view: the rendered png could not be read: {e}"),
-            }
-            self.arm_job = None;
-            ctx.request_repaint();
-        } else if !png.exists() && errf.exists() {
-            let raw = std::fs::read_to_string(&errf).unwrap_or_default();
-            let (msg, names) = Self::split_arm_names(&raw);
-            self.arm_status = if msg.is_empty() {
-                "ARM view: the render failed".to_string()
-            } else {
-                format!("ARM view: {}", msg.trim_start_matches("stereo png: ").trim())
-            };
-            self.arm_names = names;
-            // the job stays recorded on purpose: clearing it made every following frame treat the same specimen as
-            // new, respawn the child, delete this very .err and rewrite it - the status flickered between
-            // "rendering..." and the message forever (v0.5.8). It is cleared when a picture loads or the key changes.
-        }
-    }
-
-    /// A chip click: select that specimen (the same path a browser or marker click takes) so the next arm_tick
-    /// renders its net in this half. A name the document does not hold changes nothing.
-    fn arm_chip_click(&mut self, name: &str) {
-        let k = self.doc.as_ref().and_then(|doc| (0..doc.specs.len()).position(|i| &doc.specs[i].name == name));
-        if let Some(k) = k {
-            self.apply_pick(Some(k), None);
-        }
-    }
-
-    /// Splits arm-studio's matching error into the human part and the machine tail (the names that do exist), so
-    /// the status can be shown wrapped while the names become chips. No tail -> nothing to chip.
-    pub(super) fn split_arm_names(raw: &str) -> (String, Vec<String>) {
-        match raw.split_once("\n|ARMNAMES:") {
-            Some((msg, tail)) => (
-                msg.trim().to_string(),
-                tail.split(',').map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect(),
-            ),
-            None => (raw.trim().to_string(), Vec::new()),
-        }
-    }
-
-    /// The right half of the stereonet card while the ARM view is on: the rendered png fitted inside it, or whatever
-    /// arm_tick has to say until there is one (rendering..., or the matching error verbatim). Painter only - a widget
-    /// after a full-window allocate lands outside the visible area.
-    fn paint_arm_half(&mut self, ui: &mut Ui, rect: Rect) {
-        if let Some((tid, _)) = &self.arm_tex {
-            let pa = ui.painter_at(rect);
-            let tsz = Vec2::new(tid.size()[0] as f32, tid.size()[1] as f32);
-            let area = rect.shrink(6.0);
-            if tsz.x > 0.0 && tsz.y > 0.0 && area.width() > 1.0 && area.height() > 1.0 {
-                let scale = (area.width() / tsz.x).min(area.height() / tsz.y);
-                let r = Rect::from_center_size(area.center(), tsz * scale);
-                let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-                pa.image(tid.id(), r, uv, egui::Color32::WHITE);
-            }
-        }
-        let head = if self.arm_tex.is_some() {
-            "ARM view".to_string()
-        } else if self.arm_status.is_empty() {
-            "ARM view: rendering...".to_string()
-        } else {
-            format!("ARM view: {}", self.arm_status.trim_start_matches("ARM view: ").trim())
-        };
-        // wrap the message by words so a long path stays readable inside the half card instead of running off it
-        let width = (rect.width() - 12.0).max(40.0);
-        let mut pad = rect;
-        pad.min += Vec2::new(6.0, 4.0);
-        pad.max.x = pad.min.x + width;
-        let mut child = ui.new_child(UiBuilder::new().max_rect(pad));
-        child.add(egui::Label::new(egui::RichText::new(head).size(11.0)).wrap());
-        // the names that do have a run become chips: click one and this half draws *that* specimen's net
-        let names: Vec<String> = self.arm_names.iter().take(24).cloned().collect();
-        let mut y = child.cursor().min.y + 6.0;
-        for chunk in names.chunks(5) {
-            let row = Rect::from_min_size(Pos2::new(pad.min.x, y), Vec2::new(width, 20.0));
-            let mut r = ui.new_child(UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Min)));
-            for n in chunk {
-                if r.add(egui::Button::new(n.clone()).small())
-                    .on_hover_text(format!("{n} has an ARM run: click to select it and draw its stereonet here"))
-                    .clicked()
-                {
-                    self.arm_chip_click(n);
-                    ui.ctx().request_repaint();
-                }
-            }
-            y += 22.0;
-        }
-    }
-
     /// The panes that are popped out, each in a native window of its own (movable to another screen). Closing the window and
     /// Shift+Ctrl+Space inside it put the pane back.
     pub(super) fn pane_popouts(&mut self, ctx: &egui::Context) {
@@ -3858,11 +3662,11 @@ impl App {
             }
         } else {
             self.pop_settle = 0;
+            self.pop_awake = false;
         }
         if !self.pop_awake && !popped_now.is_empty() {
             ctx.request_repaint();
         }
-        self.arm_tick(ctx);
         let list: Vec<(PaneId, Option<[f32; 4]>)> = self.popped.clone();
         let th = self.theme();
         for (id, geom) in list {
@@ -3891,50 +3695,12 @@ impl App {
                 if ui.available_size().y > 1.0 || rect.height() > 1.0 {
                     self.pop_awake = true;
                 }
-                // the ARM view toggle lives in this window only; the docked card keeps no such button. The row gets a
-                // band of its own so the plot slot, which paints into its rect, cannot cover it.
-                if ui.available_size().y > 1.0 {
-                    self.pop_awake = true;
-                }
                 if std::env::var_os("AMS_STUDIO_ARM_DEBUG").is_some() && id == PaneId::Stereo && self.pop_dbg != 90 {
                     self.pop_dbg += 1;
-                    eprintln!("popdbg {}: view={} tex={} avail={:?}", self.pop_dbg, self.arm_view, self.arm_tex.as_ref().map(|(_, p)| p.display().to_string()).unwrap_or_else(|| "none".into()), ui.available_size());
-                }
-                const ARM_HEAD: f32 = 26.0;
-                let mut header_on = false;
-                // the row is drawn first, while the cursor still sits at the top of the window: the full-window
-                // allocate below would put anything after it outside the visible area
-                // the row is there whether the ARM view is on or off - without it the window had no way to turn the
-                // feature on (v0.5.1 shipped a toggle that only existed after something else had enabled it)
-                if id == PaneId::Stereo {
-                    header_on = true;
-                    ui.horizontal(|ui| {
-                        let on = self.arm_view;
-                        if ui
-                            .add(egui::Button::selectable(on, "ARM view"))
-                            .on_hover_text(if on {
-                                "Show the stereonet as ARM Studio draws it (rendered by the arm-studio binary for the selected specimen); click to switch back to the AMS view"
-                            } else {
-                                "Render the stereonet of the selected specimen with the arm-studio binary and show it in this window instead of the plot; click to turn the ARM view on"
-                            })
-                            .clicked()
-                        {
-                            self.arm_view = !on;
-                            if !self.arm_view {
-                                self.arm_tex = None;
-                            }
-                        }
-                        if on && !self.arm_status.is_empty() {
-                            ui.label(RichText::new(self.arm_status.clone()).weak().small());
-                        }
-                    });
+                    eprintln!("popdbg {}: view={} airm={} avail={:?}", self.pop_dbg, self.arm_view, self.arm.n_tensors(), ui.available_size());
                 }
                 ui.allocate_rect(rect, Sense::hover());
-                let mut inner = rect.shrink(6.0);
-                if header_on {
-                    // the band goes under the row: reserving at the bottom let pane_frame paint the card over it
-                    inner.min.y += ARM_HEAD;
-                }
+                let inner = rect.shrink(6.0);
                 let out = match id {
                     PaneId::Core => {
                         self.cv.rect = inner;
@@ -3943,7 +3709,7 @@ impl App {
                         o
                     }
                     PaneId::Stereo => {
-                        // the card splits itself (plot_slot) when the ARM view is on; nothing special here any more
+                        // plot_slot -> pane_frame already provides the single "ARM view" toggle in the card header.
                         let d = self.slot_data();
                         self.plot_slot(ui, 0, inner, &d, &th)
                     }
@@ -4305,10 +4071,11 @@ impl App {
             // Pop out checkbox was; popping a pane out stays on Shift+Ctrl+Space and on the window itself)
             if i == 0 {
                 let on = self.arm_view;
-                if ui.add(egui::Button::selectable(on, "ARM view")).on_hover_text("Show the stereonet ARM Studio draws next to this one: the selected specimen is rendered by the arm-studio binary into the right half of this card and of any popped-out window. Click to go back to the AMS net alone.").clicked() {
+                if ui.add(egui::Button::selectable(on, "ARM view")).on_hover_text("Show all companion AIRM specimens on a synced stereonet next to the AMS net. Selecting on either stereonet highlights the matching specimens on both.").clicked() {
                     self.arm_view = !on;
                     if !self.arm_view {
-                        self.arm_tex = None;
+                        self.arm.arm_only_picked.clear();
+                        self.arm.keep_arm_only = false;
                     }
                 }
             }

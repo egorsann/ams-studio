@@ -1,4 +1,5 @@
 //! Core of AMS Studio: `.ams` reading and anisotropy maths (no GUI).
+pub mod airm;
 pub mod alteration;
 pub mod ams;
 pub mod coords;
